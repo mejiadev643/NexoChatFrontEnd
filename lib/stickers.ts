@@ -8,6 +8,32 @@ export const STICKER_ACCEPT = ".jpg,.jpeg,.png,.webp,.gif";
 
 export const STICKER_OUTPUT_SIZE = 512;
 
+// Decide si un sticker debe renderizarse en vertical (9:16). Sin dimensiones
+// válidas se conserva el formato cuadrado por compatibilidad.
+export function isVerticalSticker(
+  dimensions: { width?: number | null; height?: number | null } | null | undefined,
+): boolean {
+  const width = dimensions?.width;
+  const height = dimensions?.height;
+  if (typeof width !== "number" || typeof height !== "number" || width <= 0 || height <= 0) {
+    return false;
+  }
+  return height > width;
+}
+
+// Decide si un sticker debe renderizarse en horizontal (16:9). Sin dimensiones
+// válidas se conserva el formato cuadrado por compatibilidad.
+export function isHorizontalSticker(
+  dimensions: { width?: number | null; height?: number | null } | null | undefined,
+): boolean {
+  const width = dimensions?.width;
+  const height = dimensions?.height;
+  if (typeof width !== "number" || typeof height !== "number" || width <= 0 || height <= 0) {
+    return false;
+  }
+  return width > height;
+}
+
 export function validateStickerImage(file: File): string | null {
   if (!STICKER_MIME_TYPES.includes(file.type as (typeof STICKER_MIME_TYPES)[number])) {
     return "Elige una imagen JPEG, PNG, WebP o GIF.";

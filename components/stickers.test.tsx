@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ChatDashboard from "./chat-dashboard";
+import StickerMessage from "./sticker-message";
 import { useStore } from "@/hooks/store";
 import type { Message } from "@/interfaces/MessageInterface";
 import type { Sticker, StickerLibrary } from "@/services/stickers";
@@ -57,6 +58,9 @@ vi.mock("@/services/chats", () => ({
   pinMessage: mocks.pinMessage,
   unpinMessage: mocks.unpinMessage,
   deleteConversation: mocks.deleteConversation,
+  editMessage: vi.fn(),
+  viewOnceMessage: vi.fn(),
+  downloadViewOnceAttachment: vi.fn(),
   fetchUserAvatar: mocks.fetchUserAvatar,
   fetchConversationAvatar: mocks.fetchConversationAvatar,
   fetchGroupProfile: mocks.profile,
@@ -288,6 +292,9 @@ describe("panel de stickers", () => {
     expect(within(panel).getByRole("tab", { name: "Favoritos" })).toBeInTheDocument();
     expect(within(panel).getByRole("tab", { name: "Reacciones" })).toBeInTheDocument();
     const favoriteButton = await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    expect(favoriteButton).toHaveClass("aspect-square");
+    const favoriteImage = await within(panel).findByRole("img", { name: "Sticker 101" });
+    expect(favoriteImage).toHaveClass("object-contain");
     expect(within(panel).queryByRole("button", { name: "Enviar sticker 102" })).not.toBeInTheDocument();
 
     await user.click(within(panel).getByRole("tab", { name: "Reacciones" }));
@@ -468,6 +475,110 @@ describe("crear sticker con recorte cuadrado", () => {
     expect(mocks.fetchStickers.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("permite elegir 9:16, recorta en 360×640 y exporta con esa proporción", async () => {
+    mocks.createSticker.mockResolvedValue({
+      id: 304,
+      image_url: "/api/stickers/304/image",
+      is_favorite: true,
+      collection_id: null,
+      width: 360,
+      height: 640,
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+    fireEvent.change(input, { target: { files: [new File(["img"], "foto.png", { type: "image/png" })] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 400, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 300, configurable: true });
+    fireEvent.load(source);
+
+    const aspectGroup = await within(dialog).findByRole("group", { name: "Proporción" });
+    const square = within(aspectGroup).getByLabelText("4:4");
+    const vertical = within(aspectGroup).getByLabelText("9:16");
+    expect(square).toBeChecked();
+    expect(vertical).not.toBeChecked();
+
+    const canvas = within(dialog).getByLabelText("Vista previa del recorte");
+    expect(canvas).toHaveAttribute("width", "512");
+    expect(canvas).toHaveAttribute("height", "512");
+    expect(canvas.className).toContain("aspect-square");
+
+    await user.click(vertical);
+    expect(vertical).toBeChecked();
+    await waitFor(() => expect(canvas).toHaveAttribute("width", "360"));
+    expect(canvas).toHaveAttribute("height", "640");
+    expect(canvas.className).toContain("aspect-[9/16]");
+    await waitFor(() => expect(canvasClearRect).toHaveBeenLastCalledWith(0, 0, 360, 640));
+
+    await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+    await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
+    const [blob, options] = mocks.createSticker.mock.calls[0] as [Blob, { collectionId: number | null; isFavorite: boolean }];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe("image/png");
+    expect(options).toEqual({ collectionId: null, isFavorite: true });
+  });
+
+  it("ofrece las proporciones 4:4, 9:16 y 16:9 y recorta 16:9 en 640×360", async () => {
+    mocks.createSticker.mockResolvedValue({
+      id: 305,
+      image_url: "/api/stickers/305/image",
+      is_favorite: true,
+      collection_id: null,
+      width: 640,
+      height: 360,
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+    fireEvent.change(input, { target: { files: [new File(["img"], "foto.png", { type: "image/png" })] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 640, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 360, configurable: true });
+    fireEvent.load(source);
+
+    const aspectGroup = await within(dialog).findByRole("group", { name: "Proporción" });
+    const square = within(aspectGroup).getByLabelText("4:4");
+    const vertical = within(aspectGroup).getByLabelText("9:16");
+    const horizontal = within(aspectGroup).getByLabelText("16:9");
+    expect(square).toBeChecked();
+    expect(vertical).not.toBeChecked();
+    expect(horizontal).not.toBeChecked();
+    expect(within(aspectGroup).getByText("640 × 360 px")).toBeInTheDocument();
+
+    const canvas = within(dialog).getByLabelText("Vista previa del recorte");
+    await user.click(horizontal);
+    expect(horizontal).toBeChecked();
+    await waitFor(() => expect(canvas).toHaveAttribute("width", "640"));
+    expect(canvas).toHaveAttribute("height", "360");
+    expect(canvas.className).toContain("aspect-video");
+    expect(canvas.className).toContain("w-64");
+    await waitFor(() => expect(canvasClearRect).toHaveBeenLastCalledWith(0, 0, 640, 360));
+
+    await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+    await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
+    const [blob, options] = mocks.createSticker.mock.calls[0] as [Blob, { collectionId: number | null; isFavorite: boolean }];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe("image/png");
+    expect(options).toEqual({ collectionId: null, isFavorite: true });
+  });
+
   it("guarda en una colección existente o nueva y permite cerrar con Escape", async () => {
     mocks.createSticker.mockResolvedValue({
       id: 301,
@@ -545,14 +656,80 @@ describe("crear sticker con recorte cuadrado", () => {
     const gif = new File(["gif"], "animado.gif", { type: "image/gif" });
     fireEvent.change(input, { target: { files: [gif] } });
     const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 400, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 400, configurable: true });
     fireEvent.load(source);
 
     expect(await within(dialog).findByText("Los stickers animados se guardan sin recorte")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Proporción detectada: 4:4")).toBeInTheDocument();
     expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
     const preview = within(dialog).getByRole("img", { name: "Vista previa del sticker animado" });
     expect(preview).toHaveAttribute("src", expect.stringContaining("blob:"));
 
     await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+    await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
+    expect(mocks.createSticker.mock.calls[0][0]).toBe(gif);
+    expect(mocks.createSticker.mock.calls[0][1]).toEqual({ collectionId: null, isFavorite: true });
+  });
+
+  it("rechaza un sticker animado con proporción fuera de 4:4, 9:16 o 16:9", async () => {
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+
+    const gif = new File(["gif"], "apaisado.gif", { type: "image/gif" });
+    fireEvent.change(input, { target: { files: [gif] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 400, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 300, configurable: true });
+    fireEvent.load(source);
+
+    expect(await within(dialog).findByText(/La proporción de la imagen \(4:3\) no es válida\. Usa una imagen 4:4, 9:16 o 16:9\./)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Guardar sticker" })).toBeDisabled();
+    expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
+    expect(mocks.createSticker).not.toHaveBeenCalled();
+  });
+
+  it("acepta un sticker animado 16:9 sin recorte", async () => {
+    mocks.createSticker.mockResolvedValue({
+      id: 306,
+      image_url: "/api/stickers/306/image",
+      is_favorite: true,
+      collection_id: null,
+      width: 640,
+      height: 360,
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+
+    const gif = new File(["gif"], "horizontal.gif", { type: "image/gif" });
+    fireEvent.change(input, { target: { files: [gif] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 640, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 360, configurable: true });
+    fireEvent.load(source);
+
+    expect(await within(dialog).findByText("Proporción detectada: 16:9")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
+    const preview = within(dialog).getByRole("img", { name: "Vista previa del sticker animado" });
+    expect(preview).toHaveClass("aspect-video", "w-64", "object-contain");
+    await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+
     await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
     expect(mocks.createSticker.mock.calls[0][0]).toBe(gif);
     expect(mocks.createSticker.mock.calls[0][1]).toEqual({ collectionId: null, isFavorite: true });
@@ -585,16 +762,123 @@ describe("crear sticker con recorte cuadrado", () => {
 
     fireEvent.change(input, { target: { files: [webp] } });
     const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    Object.defineProperty(source, "naturalWidth", { value: 360, configurable: true });
+    Object.defineProperty(source, "naturalHeight", { value: 640, configurable: true });
     fireEvent.load(source);
 
     expect(await within(dialog).findByText("Los stickers animados se guardan sin recorte")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Proporción detectada: 9:16")).toBeInTheDocument();
     expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
+    const preview = within(dialog).getByRole("img", { name: "Vista previa del sticker animado" });
+    expect(preview).toHaveClass("h-80", "w-auto", "object-contain");
     await user.click(within(dialog).getByLabelText("Reacciones"));
     await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
 
     await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
     expect(mocks.createSticker.mock.calls[0][0]).toBe(webp);
     expect(mocks.createSticker.mock.calls[0][1]).toEqual({ collectionId: 5, isFavorite: false });
+  });
+});
+
+describe("render de stickers 4:4, 9:16 y 16:9", () => {
+  it("muestra 9:16 vertical, 16:9 horizontal y 4:4 cuadrado en el mensaje y el visor sin deformar", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      stickerMessage({
+        id: 75,
+        user_id: 1,
+        user: { id: 1, name: "Cuenta" },
+        sticker: { id: 301, image_url: "/api/stickers/301/image", width: 360, height: 640 },
+      }),
+      stickerMessage({
+        id: 76,
+        user_id: 1,
+        user: { id: 1, name: "Cuenta" },
+        sticker: { id: 302, image_url: "/api/stickers/302/image", width: 512, height: 512 },
+      }),
+      stickerMessage({
+        id: 77,
+        user_id: 1,
+        user: { id: 1, name: "Cuenta" },
+        sticker: { id: 303, image_url: "/api/stickers/303/image", width: 640, height: 360 },
+      }),
+    ]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByLabelText("Escribe un mensaje");
+
+    const images = await screen.findAllByRole("img", { name: "Sticker de Cuenta" });
+    expect(images).toHaveLength(3);
+    expect(images[0]).toHaveClass("h-64", "w-auto", "object-contain");
+    expect(images[1]).toHaveClass("h-40", "w-40", "object-contain");
+    expect(images[2]).toHaveClass("h-36", "w-64", "object-contain");
+
+    const openButtons = screen.getAllByRole("button", { name: "Abrir sticker de Cuenta" });
+    await user.click(openButtons[0]);
+    let viewer = await screen.findByRole("dialog", { name: "Visor de sticker de Cuenta" });
+    let amplified = within(viewer).getByRole("img", { name: "Sticker ampliado de Cuenta" });
+    expect(amplified.className).toContain("max-h-[80dvh]");
+    expect(amplified.className).toContain("h-auto");
+    expect(amplified.className).toContain("object-contain");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Visor de sticker de Cuenta" })).not.toBeInTheDocument());
+    await user.click(screen.getAllByRole("button", { name: "Abrir sticker de Cuenta" })[1]);
+    viewer = await screen.findByRole("dialog", { name: "Visor de sticker de Cuenta" });
+    amplified = within(viewer).getByRole("img", { name: "Sticker ampliado de Cuenta" });
+    expect(amplified.className).toContain("max-h-[80dvh]");
+    expect(amplified.className).toContain("h-64");
+    expect(amplified.className).toContain("w-64");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Visor de sticker de Cuenta" })).not.toBeInTheDocument());
+    await user.click(screen.getAllByRole("button", { name: "Abrir sticker de Cuenta" })[2]);
+    viewer = await screen.findByRole("dialog", { name: "Visor de sticker de Cuenta" });
+    amplified = within(viewer).getByRole("img", { name: "Sticker ampliado de Cuenta" });
+    expect(amplified.className).toContain("w-80");
+    expect(amplified.className).toContain("max-w-[90vw]");
+    expect(amplified.className).toContain("h-auto");
+    expect(amplified.className).toContain("object-contain");
+  });
+
+  it("usa un esqueleto de carga acorde a la proporción", () => {
+    mocks.fetchStickerImage.mockReturnValue(new Promise(() => {}));
+    const props = {
+      own: false,
+      authorName: "Ana Prueba",
+      archived: false,
+      library: null,
+      libraryLoading: false,
+      libraryError: null,
+      onLibraryChanged: vi.fn(),
+      onSessionExpired: vi.fn(),
+    };
+    const first = render(
+      <StickerMessage
+        sticker={{ id: 401, image_url: "/api/stickers/401/image", width: 360, height: 640 }}
+        {...props}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveClass("h-64", "w-36");
+    first.unmount();
+
+    const second = render(
+      <StickerMessage
+        sticker={{ id: 403, image_url: "/api/stickers/403/image", width: 640, height: 360 }}
+        {...props}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveClass("h-36", "w-64");
+    second.unmount();
+
+    render(
+      <StickerMessage
+        sticker={{ id: 402, image_url: "/api/stickers/402/image", width: null, height: null }}
+        {...props}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveClass("h-40", "w-40");
   });
 });
 
@@ -779,10 +1063,12 @@ describe("stickers en grupos archivados, tiempo real y accesibilidad", () => {
         id: 80,
         user_id: 8,
         user: { id: 8, name: "Ana Prueba" },
-        sticker: { id: 202, image_url: "/api/stickers/202/image" },
+        sticker: { id: 202, image_url: "/api/stickers/202/image", width: 360, height: 640 },
       }),
     }));
-    expect(await screen.findByRole("button", { name: "Abrir sticker de Ana Prueba" })).toBeInTheDocument();
+    const incomingButton = await screen.findByRole("button", { name: "Abrir sticker de Ana Prueba" });
+    expect(within(incomingButton).getByRole("img", { name: "Sticker de Ana Prueba" }))
+      .toHaveClass("h-64", "w-auto", "object-contain");
 
     act(() => handlers.get("user.1:.message.new")?.({
       conversation_id: 10,

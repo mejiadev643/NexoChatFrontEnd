@@ -31,6 +31,8 @@ describe("servicios de stickers", () => {
           image_url: "/api/stickers/11/image",
           is_favorite: true,
           collection_id: 3,
+          width: 512,
+          height: 512,
           storage_key: "stickers/privado.png",
           user_id: 1,
         },
@@ -46,6 +48,8 @@ describe("servicios de stickers", () => {
               image_url: "/api/stickers/11/image",
               is_favorite: true,
               collection_id: 3,
+              width: 512,
+              height: 512,
               storage_key: "stickers/privado.png",
             },
             {
@@ -53,6 +57,8 @@ describe("servicios de stickers", () => {
               image_url: null,
               is_favorite: false,
               collection_id: 3,
+              width: 360,
+              height: 640,
               email: "ajeno@example.test",
             },
             { id: 0, image_url: null },
@@ -65,13 +71,34 @@ describe("servicios de stickers", () => {
     const library = await fetchStickers();
 
     expect(library).toEqual({
-      favorites: [{ id: 11, image_url: "/api/stickers/11/image", is_favorite: true, collection_id: 3 }],
+      favorites: [{
+        id: 11,
+        image_url: "/api/stickers/11/image",
+        is_favorite: true,
+        collection_id: 3,
+        width: 512,
+        height: 512,
+      }],
       collections: [{
         id: 3,
         name: "Reacciones",
         stickers: [
-          { id: 11, image_url: "/api/stickers/11/image", is_favorite: true, collection_id: 3 },
-          { id: 12, image_url: null, is_favorite: false, collection_id: 3 },
+          {
+            id: 11,
+            image_url: "/api/stickers/11/image",
+            is_favorite: true,
+            collection_id: 3,
+            width: 512,
+            height: 512,
+          },
+          {
+            id: 12,
+            image_url: null,
+            is_favorite: false,
+            collection_id: 3,
+            width: 360,
+            height: 640,
+          },
         ],
       }],
     });
@@ -88,6 +115,8 @@ describe("servicios de stickers", () => {
         image_url: "/api/stickers/21/image",
         is_favorite: true,
         collection_id: 5,
+        width: 512,
+        height: 512,
         storage_key: "stickers/secreto.png",
       },
     } as never);
@@ -100,6 +129,8 @@ describe("servicios de stickers", () => {
       image_url: "/api/stickers/21/image",
       is_favorite: true,
       collection_id: 5,
+      width: 512,
+      height: 512,
     });
     expect(post).toHaveBeenCalledTimes(1);
     const [url, body, config] = post.mock.calls[0] as unknown as [string, FormData, { headers: Record<string, string> }];
@@ -128,6 +159,8 @@ describe("servicios de stickers", () => {
       image_url: "/api/stickers/21/image",
       is_favorite: false,
       collection_id: null,
+      width: null,
+      height: null,
     });
     expect(patch).toHaveBeenCalledWith("/api/stickers/21", { is_favorite: false, collection_id: null });
 
@@ -194,15 +227,40 @@ describe("servicios de stickers", () => {
       sticker: {
         id: 12,
         image_url: "/api/stickers/12/image",
+        width: 360,
+        height: 640,
         storage_key: "stickers/privado.png",
         is_favorite: true,
       },
       file_path: "/private/archivo.png",
     } as never);
 
-    expect(normalized.sticker).toEqual({ id: 12, image_url: "/api/stickers/12/image" });
+    expect(normalized.sticker).toEqual({
+      id: 12,
+      image_url: "/api/stickers/12/image",
+      width: 360,
+      height: 640,
+    });
     expect(JSON.stringify(normalized)).not.toContain("storage_key");
     expect(JSON.stringify(normalized)).not.toContain("privado.png");
+
+    // Dimensiones inválidas se normalizan a null (se renderiza como 4:4).
+    const invalidDimensions = safeMessage({
+      id: 92,
+      conversation_id: 25,
+      user_id: 8,
+      content: "",
+      type: "sticker",
+      created_at: "2026-01-05T00:00:00Z",
+      user: { id: 8, name: "Ana", avatar_url: null },
+      sticker: { id: 13, image_url: "/api/stickers/13/image", width: "abc", height: -5 },
+    } as never);
+    expect(invalidDimensions.sticker).toEqual({
+      id: 13,
+      image_url: "/api/stickers/13/image",
+      width: null,
+      height: null,
+    });
 
     const invalid = safeMessage({
       id: 91,

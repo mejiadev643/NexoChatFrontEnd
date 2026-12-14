@@ -5,6 +5,8 @@ import type {
   MessageReactionResponse,
   ReactionEmoji,
   SendMessageResponse,
+  ViewOnceAttachment,
+  ViewOnceMessageResponse,
 } from "@/interfaces/MessageInterface";
 import { normalizeLinkPreview } from "@/lib/link-preview";
 import { normalizeReactions } from "@/lib/reactions";
@@ -37,9 +39,12 @@ function safeChat(chat: Chat): Chat {
       id: chat.latest_message.id,
       conversation_id: chat.latest_message.conversation_id,
       user_id: chat.latest_message.user_id,
-      content: chat.latest_message.content,
+      content: chat.latest_message.view_once === true ? "" : chat.latest_message.content,
       type: chat.latest_message.type,
       created_at: chat.latest_message.created_at,
+      edited_at: chat.latest_message.edited_at ?? null,
+      view_once: chat.latest_message.view_once === true,
+      viewed: chat.latest_message.viewed === true,
       reactions: normalizeReactions(chat.latest_message.reactions),
       sticker: normalizeStickerRef(chat.latest_message.sticker),
     } : null,
@@ -91,23 +96,29 @@ function normalizeMentions(mentions: unknown): MessageMention[] | undefined {
 // Normalización única de mensajes (allowlist de campos y reacciones): la usan
 // tanto el servicio como el panel de conversaciones para no divergir.
 export function safeMessage(message: Message): Message {
+  // Defensa extra: aunque el contrato ya oculta el contenido de view-once, el
+  // frontend tampoco lo conserva en memoria ni lo muestra por error.
+  const viewOnce = message.view_once === true;
   return {
     id: message.id,
     conversation_id: message.conversation_id,
     user_id: message.user_id,
-    content: message.content,
+    content: viewOnce ? "" : message.content,
     type: message.type,
     is_read: message.is_read,
     created_at: message.created_at,
     updated_at: message.updated_at,
+    edited_at: message.edited_at ?? null,
+    view_once: viewOnce,
+    viewed: message.viewed === true,
     user: message.user ? { id: message.user.id, name: message.user.name, avatar_url: message.user.avatar_url } : { id: message.user_id, name: "Participante" },
     reply_to_message_id: message.reply_to_message_id,
     reply_to: message.reply_to ?? null,
-    attachment: message.attachment ?? null,
+    attachment: viewOnce ? null : (message.attachment ?? null),
     reactions: normalizeReactions(message.reactions),
     mentions: normalizeMentions(message.mentions),
-    link_preview: normalizeLinkPreview(message.link_preview),
-    sticker: normalizeStickerRef(message.sticker),
+    link_preview: viewOnce ? null : normalizeLinkPreview(message.link_preview),
+    sticker: viewOnce ? null : normalizeStickerRef(message.sticker),
   };
 }
 
@@ -145,6 +156,52 @@ export async function fetchMessages(chatId: number, options?: FetchMessagesOptio
 export async function sendMessage(chatId: number, message: SendMessageResponse): Promise<Message> {
   const response = await api.post<Message>(`/api/conversations/${chatId}/messages`, message);
   return safeMessage(response.data);
+}
+
+// PATCH sólo para el autor, texto normal y dentro del plazo (spec 017). El
+// backend devuelve el mensaje serializado ya actualizado (incluye edited_at).
+export async function editMessage(messageId: number, content: string): Promise<Message> {
+  const response = await api.patch<Message>(`/api/messages/${messageId}`, { content });
+  return safeMessage(response.data);
+}
+
+// POST de revelado de un view-once. El backend sólo responde una vez por
+// usuario; a partir de aquí el contenido vive únicamente en el modal.
+export async function viewOnceMessage(messageId: number): Promise<ViewOnceMessageResponse> {
+  const response = await api.post<ViewOnceMessageResponse>(`/api/messages/${messageId}/view`);
+  return safeViewOnceResponse(response.data);
+}
+
+function safeViewOnceAttachment(raw: unknown): ViewOnceAttachment | null {
+  if (!raw || typeof raw !== "object") return null;
+  const attachment = raw as Record<string, unknown>;
+  const name = typeof attachment.name === "string" ? attachment.name : "";
+  const mimeType = typeof attachment.mime_type === "string" ? attachment.mime_type : "";
+  const sizeBytes = Number(attachment.size_bytes);
+  const viewToken = typeof attachment.view_token === "string" ? attachment.view_token : "";
+  return {
+    name,
+    mime_type: mimeType,
+    size_bytes: Number.isFinite(sizeBytes) ? Math.max(0, Math.trunc(sizeBytes)) : 0,
+    view_token: viewToken,
+  };
+}
+
+function safeViewOnceResponse(data: Partial<ViewOnceMessageResponse> | null | undefined): ViewOnceMessageResponse {
+  return {
+    content: typeof data?.content === "string" ? data.content : "",
+    attachment: safeViewOnceAttachment(data?.attachment),
+  };
+}
+
+// Descarga autenticada del adjunto revelado. El token firmado viaja como query
+// porque el endpoint de adjuntos exige `view_token` para mensajes view-once.
+export async function downloadViewOnceAttachment(messageId: number, viewToken: string): Promise<Blob> {
+  const response = await api.get<Blob>(`/api/messages/${messageId}/attachment`, {
+    responseType: "blob",
+    params: { view_token: viewToken },
+  });
+  return response.data;
 }
 
 // PUT crea o reemplaza la reacción del usuario autenticado; el backend
@@ -197,6 +254,7 @@ export async function uploadMessageAttachment(
   replyToMessageId?: number,
   onProgress?: (progress: number) => void,
   mentions?: number[],
+  viewOnce = false,
 ): Promise<Message> {
   const form = new FormData();
   form.append("attachment", file);
@@ -204,6 +262,7 @@ export async function uploadMessageAttachment(
   if (replyToMessageId !== undefined) form.append("reply_to_message_id", String(replyToMessageId));
   // Laravel espera el arreglo como `mentions[]` en multipart.
   for (const id of new Set(mentions ?? [])) form.append("mentions[]", String(id));
+  if (viewOnce) form.append("view_once", "true");
   const response = await api.post<Message>(`/api/conversations/${chatId}/messages`, form, {
     headers: { "Content-Type": "multipart/form-data" },
     onUploadProgress: (event) => {

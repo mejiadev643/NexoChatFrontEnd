@@ -2,7 +2,8 @@
 
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, CircleUserRound, Download, FilePlus2, ImagePlus, MessageCircle, Pin, PinOff, Search, Send, Sticker as StickerIcon, Trash2, Users, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, Download, Eye, FilePlus2, ImagePlus, Pin, PinOff, Send, Sticker as StickerIcon, Trash2, X } from "lucide-react";
+import AppIcon from "./app-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,7 +12,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { useEcho } from "@/hooks/useEcho";
 import { useStore } from "@/hooks/store";
 import type { Chat, ChatParticipant, GroupProfile, UserSearchResult } from "@/interfaces/ChatInterface";
-import type { Message, MessageMention, MessageReaction, ReactionEmoji, SendMessageResponse } from "@/interfaces/MessageInterface";
+import type { Message, MessageMention, MessageReaction, ReactionEmoji, SendMessageResponse, ViewOnceAttachment } from "@/interfaces/MessageInterface";
 import { normalizeLinkPreview } from "@/lib/link-preview";
 import { renderMessageContent } from "@/lib/message-content";
 import { applyReactionEvent, toggleReactionOptimistically } from "@/lib/reactions";
@@ -24,6 +25,7 @@ import {
   declineOwnershipTransfer,
   deleteConversation,
   downloadMessageAttachment,
+  editMessage,
   fetchChats,
   fetchGroupProfile,
   fetchMessages,
@@ -35,6 +37,7 @@ import {
   sendMessage,
   unpinMessage,
   uploadMessageAttachment,
+  viewOnceMessage,
 } from "@/services/chats";
 import { fetchStickers, type Sticker, type StickerLibrary } from "@/services/stickers";
 import AudioAttachment from "./audio-attachment";
@@ -49,6 +52,7 @@ import StickerMessage from "./sticker-message";
 import StickerPanel from "./sticker-panel";
 import { ThemeToggle } from "./theme-toggle";
 import ProtectedAvatar from "./protected-avatar";
+import ViewOnceDialog from "./view-once-dialog";
 import {
   isNotificationSoundEnabled,
   playNotificationSound,
@@ -70,6 +74,48 @@ const COMPOSER_MAX_HEIGHT = 160;
 const MESSAGES_PAGE_SIZE = 50;
 // Distancia al inicio (px) que dispara la carga automática de anteriores.
 const HISTORY_SCROLL_THRESHOLD = 120;
+// Ventana de edición de mensajes propios (spec 017).
+const EDIT_WINDOW_MS = 5 * 60 * 1000;
+const VIEW_ONCE_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+// Sólo el autor, en texto normal no view-once, dentro de 5 minutos desde
+// created_at y con la conversación sin archivar.
+function canEditMessage(
+  message: Message,
+  chat: Chat | null,
+  userId: number | undefined,
+  now: number,
+): boolean {
+  if (!chat || !userId || chat.archived_at) return false;
+  if (message.user_id !== userId || message.type !== "text" || message.view_once) return false;
+  const createdAt = new Date(message.created_at).getTime();
+  if (!Number.isFinite(createdAt)) return false;
+  return now - createdAt < EDIT_WINDOW_MS;
+}
+
+function editErrorMessage(error: unknown): string {
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  if (status === 401) return "Tu sesión terminó. Vuelve a iniciar sesión.";
+  if (status === 422) return "No se pudo editar: el plazo de 5 minutos expiró o el texto no es válido.";
+  if (status === 403) return "No puedes editar este mensaje.";
+  if (status === 404) return "El mensaje ya no está disponible.";
+  return "No se pudo editar el mensaje. Comprueba la conexión e inténtalo de nuevo.";
+}
+
+function viewOnceErrorMessage(error: unknown): string {
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  if (status === 401) return "Tu sesión terminó. Vuelve a iniciar sesión.";
+  if (status === 422) return "Este mensaje ya fue visto.";
+  if (status === 403) return "No puedes ver este mensaje de una sola vez.";
+  if (status === 404) return "El mensaje ya no está disponible.";
+  return "No se pudo abrir el mensaje de una sola vez. Inténtalo de nuevo.";
+}
+
+function editedTitle(editedAt: string): string {
+  const date = new Date(editedAt);
+  const label = Number.isNaN(date.getTime()) ? editedAt : date.toLocaleString("es-ES");
+  return `Editado: ${label}`;
+}
 
 export function mergeGroupProfile(chat: Chat, profile: GroupProfile): Chat {
   return { ...chat, ...profile };
@@ -250,7 +296,23 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [viewOnce, setViewOnce] = useState(false);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
+  // Edición inline (spec 017): sólo un mensaje a la vez.
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editClock, setEditClock] = useState(0);
+  // Revelado de mensajes view-once recibidos: el contenido sólo vive mientras
+  // el modal está abierto y se descarta al cerrar.
+  const [viewOnceModal, setViewOnceModal] = useState<{
+    messageId: number;
+    content: string;
+    attachment: ViewOnceAttachment | null;
+  } | null>(null);
+  const [viewOnceRevealId, setViewOnceRevealId] = useState<number | null>(null);
+  const [viewOnceError, setViewOnceError] = useState<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
   const [stickerCreateOpen, setStickerCreateOpen] = useState(false);
@@ -301,6 +363,8 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const messagesRef = useRef<Message[]>([]);
   const loadEarlierRef = useRef<(() => void) | null>(null);
   const previousChatIdRef = useRef<number | null>(null);
+  const viewOnceModalRef = useRef<{ messageId: number; content: string; attachment: ViewOnceAttachment | null } | null>(null);
+  const viewOnceRequestRef = useRef(0);
 
   const selectedChatRef = useRef(selectedChat);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
@@ -323,6 +387,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const isActive = useCallback(() => document.visibilityState === "visible" && document.hasFocus(), []);
   selectedChatRef.current = selectedChat;
   messagesRef.current = messages;
+  viewOnceModalRef.current = viewOnceModal;
 
   // Presencia ajena: el Set del canal `online` es la fuente de verdad una vez
   // llega `here`; antes se conserva el `is_online` que devolvió la API.
@@ -487,6 +552,15 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (previousChatIdRef.current === chatId) return;
     previousChatIdRef.current = chatId;
     setSelectedFile(null);
+    setViewOnce(false);
+    setEditingId(null);
+    setEditDraft("");
+    setEditError(null);
+    setEditSaving(false);
+    viewOnceRequestRef.current += 1;
+    setViewOnceRevealId(null);
+    setViewOnceError(null);
+    setViewOnceModal(null);
     setStickerPanelOpen(false);
     setStickerCreateOpen(false);
     setStickerNotice(null);
@@ -690,6 +764,23 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     setAtBottom(true);
   }, [selectedChat?.id]);
 
+  // La acción «Editar» desaparece en cuanto vence el plazo de 5 minutos. Se
+  // programa un timeout para el próximo vencimiento en vez de refrescar cada
+  // segundo; al dispararse se fuerza un render y se recalcula con Date.now.
+  useEffect(() => {
+    const now = Date.now();
+    const expirations = messages
+      .filter((message) => (
+        message.user_id === userId && message.type === "text" && !message.view_once
+      ))
+      .map((message) => new Date(message.created_at).getTime() + EDIT_WINDOW_MS)
+      .filter((expiresAt) => Number.isFinite(expiresAt) && expiresAt > now);
+    if (expirations.length === 0) return;
+    const delay = Math.min(...expirations) - now + 25;
+    const timer = window.setTimeout(() => setEditClock((value) => value + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [messages, userId, editClock]);
+
   // El autocompletado se cierra al pulsar fuera del composer y la lista.
   useEffect(() => {
     if (!mentionTrigger) return;
@@ -844,6 +935,10 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     setReadError(null);
     setReactionError(null);
     setPinError(null);
+    setViewOnceError(null);
+    viewOnceRequestRef.current += 1;
+    setViewOnceRevealId(null);
+    setViewOnceModal(null);
     setLoadingMessages(true);
     // Cada carga reinicia la paginación: la respuesta inicial trae los últimos 50.
     hasMoreHistoryRef.current = true;
@@ -1117,7 +1212,22 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     const normalized = safeMessage(message);
     setMessages((previous) => uniqueMessages([...previous, normalized]));
     setChats((previous) => previous.map((chat) => chat.id === normalized.conversation_id
-      ? { ...chat, latest_message: { id: normalized.id, conversation_id: normalized.conversation_id, user_id: normalized.user_id, content: normalized.content, type: normalized.type, created_at: normalized.created_at, reactions: normalized.reactions ?? [], sticker: normalized.sticker ?? null } }
+      ? {
+        ...chat,
+        latest_message: {
+          id: normalized.id,
+          conversation_id: normalized.conversation_id,
+          user_id: normalized.user_id,
+          content: normalized.view_once ? "" : normalized.content,
+          type: normalized.type,
+          created_at: normalized.created_at,
+          edited_at: normalized.edited_at ?? null,
+          view_once: normalized.view_once === true,
+          viewed: normalized.viewed === true,
+          reactions: normalized.reactions ?? [],
+          sticker: normalized.sticker ?? null,
+        },
+      }
       : chat));
   }, []);
 
@@ -1125,6 +1235,10 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const handleSendSticker = useCallback(async (sticker: Sticker) => {
     const chat = selectedChatRef.current;
     if (!chat || chat.archived_at || sending) return;
+    if (viewOnce) {
+      setComposerError("Los mensajes de una sola vez no admiten stickers.");
+      return;
+    }
     if (composer.trim() || selectedFile) {
       setComposerError("Para enviar un sticker, borra el texto y quita el archivo adjunto.");
       return;
@@ -1153,7 +1267,104 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     } finally {
       setSending(false);
     }
-  }, [composer, selectedFile, sending, replyTo, addIncomingMessage, loadChats]);
+  }, [composer, selectedFile, sending, replyTo, addIncomingMessage, loadChats, viewOnce]);
+
+  const startEdit = useCallback((message: Message) => {
+    setEditingId(message.id);
+    setEditDraft(message.content);
+    setEditError(null);
+    setEditSaving(false);
+    setViewOnceError(null);
+  }, []);
+
+  const cancelEdit = useCallback(() => {
+    setEditingId(null);
+    setEditDraft("");
+    setEditError(null);
+    setEditSaving(false);
+  }, []);
+
+  const handleSaveEdit = useCallback(async (event: FormEvent, message: Message) => {
+    event.preventDefault();
+    if (editSaving) return;
+    const content = editDraft.trim();
+    if (!content) {
+      setEditError("El mensaje no puede estar vacío.");
+      return;
+    }
+    if (content.length > 1000) {
+      setEditError("El mensaje no puede superar los 1000 caracteres.");
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const updated = await editMessage(message.id, content);
+      if (updated?.id) {
+        setMessages((previous) => previous.map((item) => item.id === message.id ? updated : item));
+        setChats((previous) => previous.map((chat) => (
+          chat.pinned_message?.id === updated.id ? { ...chat, pinned_message: updated } : chat
+        )));
+        setSelectedChat((current) => (
+          current?.pinned_message?.id === updated.id ? { ...current, pinned_message: updated } : current
+        ));
+      }
+      setEditingId(null);
+      setEditDraft("");
+    } catch (requestError) {
+      if ((requestError as { response?: { status?: number } })?.response?.status === 401) {
+        setSessionExpired(true);
+      }
+      setEditError(editErrorMessage(requestError));
+    } finally {
+      setEditSaving(false);
+    }
+  }, [editDraft, editSaving]);
+
+  const revealViewOnce = useCallback(async (message: Message) => {
+    if (!message.view_once || message.viewed) return;
+    if (!userId || message.user_id === userId) return;
+    if (viewOnceRevealId === message.id) return;
+    const requestId = ++viewOnceRequestRef.current;
+    setViewOnceRevealId(message.id);
+    setViewOnceError(null);
+    try {
+      const result = await viewOnceMessage(message.id);
+      if (
+        viewOnceRequestRef.current !== requestId
+        || selectedChatRef.current?.id !== message.conversation_id
+      ) return;
+      setViewOnceModal({
+        messageId: message.id,
+        content: result.content,
+        attachment: result.attachment,
+      });
+    } catch (requestError) {
+      if (viewOnceRequestRef.current !== requestId) return;
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      if (status === 422) {
+        // Ya fue visto en otro cliente: la tarjeta pasa a no interactiva.
+        setMessages((previous) => previous.map((item) => (
+          item.id === message.id ? { ...item, viewed: true } : item
+        )));
+      }
+      setViewOnceError(viewOnceErrorMessage(requestError));
+    } finally {
+      if (viewOnceRequestRef.current === requestId) setViewOnceRevealId(null);
+    }
+  }, [userId, viewOnceRevealId]);
+
+  const closeViewOnceModal = useCallback(() => {
+    const current = viewOnceModalRef.current;
+    if (current) {
+      setMessages((previous) => previous.map((item) => (
+        item.id === current.messageId ? { ...item, viewed: true } : item
+      )));
+    }
+    viewOnceModalRef.current = null;
+    setViewOnceModal(null);
+  }, []);
 
   const updateMessageReactions = useCallback((
     messageId: number,
@@ -1264,6 +1475,13 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       setComposerError(null);
       setHistoryError(null);
       setDownloadingError(null);
+      setViewOnceError(null);
+      setViewOnce(false);
+      setEditingId(null);
+      setEditDraft("");
+      setEditError(null);
+      viewOnceRequestRef.current += 1;
+      setViewOnceModal(null);
       setReplyTo(null);
       setGroupPanelOpen(false);
       setStickerPanelOpen(false);
@@ -1454,6 +1672,41 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         if (Number(event.conversation_id) !== selectedChat.id) return;
         applyPinnedMessage(selectedChat.id, null);
       });
+      // Edición de un mensaje de texto (spec 017): actualiza los mensajes ya
+      // cargados del chat activo sin recargar historial. Los view-once nunca
+      // aceptan contenido por evento.
+      channel.listen(".message.edited", (event: {
+        conversation_id?: number;
+        message_id?: number;
+        content?: unknown;
+        edited_at?: unknown;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        const messageId = Number(event.message_id);
+        if (!Number.isInteger(messageId) || typeof event.content !== "string") return;
+        const editedAt = typeof event.edited_at === "string" ? event.edited_at : null;
+        setMessages((previous) => previous.map((message) => (
+          message.id === messageId && !message.view_once
+            ? { ...message, content: event.content as string, edited_at: editedAt }
+            : message
+        )));
+      });
+      // Aviso de visualización: para el autor marca «Visto» en su tarjeta. El
+      // evento no identifica al lector, así que no se aplica a mensajes ajenos
+      // (ocultaría a otros destinatarios un view-once que aún no abrieron).
+      channel.listen(".message.viewed", (event: {
+        conversation_id?: number;
+        message_id?: number;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        const messageId = Number(event.message_id);
+        if (!Number.isInteger(messageId)) return;
+        setMessages((previous) => previous.map((message) => (
+          message.id === messageId && message.user_id === userId
+            ? { ...message, viewed: true }
+            : message
+        )));
+      });
     }
 
     const pendingConversationIds = new Set([
@@ -1496,6 +1749,8 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           channel.stopListening(".message.pinned");
           channel.stopListening(".message.unpinned");
           channel.stopListening(".message.preview");
+          channel.stopListening(".message.edited");
+          channel.stopListening(".message.viewed");
         }
         channel.stopListening(".ownership.transfer.accepted");
         echo.leave(`conversation.${conversationId}`);
@@ -1569,6 +1824,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       }
       if (view !== "chat") return;
       if (newGroupOpen || groupPanelOpen || emojiOpen || stickerPanelOpen || stickerCreateOpen || mentionTrigger || reactionPickerOpen) return;
+      if (editingId !== null || viewOnceModal !== null) return;
       if (replyTo) return;
       if (!selectedChatRef.current) return;
       selectedChatRef.current = null;
@@ -1579,7 +1835,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [view, newGroupOpen, groupPanelOpen, emojiOpen, stickerPanelOpen, stickerCreateOpen, mentionTrigger, reactionPickerOpen, replyTo]);
+  }, [view, newGroupOpen, groupPanelOpen, emojiOpen, stickerPanelOpen, stickerCreateOpen, mentionTrigger, reactionPickerOpen, editingId, viewOnceModal, replyTo]);
 
   const directChatFor = useCallback((personId: number) => chats.find((chat) => !chat.is_group && chat.participants.some((participant) => participant.id === personId)), [chats]);
 
@@ -1635,28 +1891,45 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (sending) return;
     if (!selectedChat || selectedChat.archived_at || (!composer.trim() && !selectedFile)) return;
     const text = composer.trim();
+    // View-once sólo admite texto y/o una imagen JPEG, PNG o WebP (spec 017).
+    if (viewOnce && selectedFile && !VIEW_ONCE_IMAGE_MIMES.has(selectedFile.type)) {
+      setComposerError("Los mensajes de una sola vez sólo permiten texto o una imagen JPEG, PNG o WebP.");
+      return;
+    }
     const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
     setSending(true); setComposerError(null); setUploadProgress(selectedFile ? 0 : null);
     try {
       let sentMessage: Message;
       if (selectedFile) {
-        sentMessage = await uploadMessageAttachment(
-          selectedChat.id,
-          selectedFile,
-          text,
-          replyTo?.id,
-          setUploadProgress,
-          mentionIds.length ? mentionIds : undefined,
-        );
+        sentMessage = viewOnce
+          ? await uploadMessageAttachment(
+            selectedChat.id,
+            selectedFile,
+            text,
+            replyTo?.id,
+            setUploadProgress,
+            mentionIds.length ? mentionIds : undefined,
+            true,
+          )
+          : await uploadMessageAttachment(
+            selectedChat.id,
+            selectedFile,
+            text,
+            replyTo?.id,
+            setUploadProgress,
+            mentionIds.length ? mentionIds : undefined,
+          );
       } else {
         const payload: SendMessageResponse = { content: text, type: "text" };
         if (replyTo) payload.reply_to_message_id = replyTo.id;
         if (mentionIds.length) payload.mentions = mentionIds;
+        if (viewOnce) payload.view_once = true;
         sentMessage = await sendMessage(selectedChat.id, payload);
       }
       if (sentMessage?.id) addIncomingMessage(sentMessage);
       setComposer(""); setSelectedFile(null); setReplyTo(null); setUploadProgress(null);
       setSelectedMentions([]); setMentionTrigger(null);
+      if (viewOnce) setViewOnce(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
       // Al primer mensaje el chat deja de estar vacío y debe aparecer en la lista.
       void loadChats();
@@ -1673,6 +1946,10 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const handleSendAudio = async (file: File) => {
     if (!selectedChat || selectedChat.archived_at) {
       throw new Error("No se puede enviar audio en esta conversación.");
+    }
+    if (viewOnce) {
+      setComposerError("Los mensajes de una sola vez sólo permiten texto o una imagen.");
+      throw new Error("Los mensajes de una sola vez sólo permiten texto o una imagen.");
     }
     const text = composer.trim();
     const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
@@ -1888,11 +2165,16 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const pinnedMessageId = pinnedMessage?.id ?? null;
   const pinnedAuthor = pinnedMessage?.user?.name ?? "Participante";
   const pinnedExcerpt = pinnedMessage
-    ? (pinnedMessage.sticker
-      ? "Sticker"
-      : (pinnedMessage.content?.trim() || pinnedMessage.attachment?.name || "Archivo adjunto"))
+    ? (pinnedMessage.view_once
+      ? "Mensaje de una sola vez"
+      : pinnedMessage.sticker
+        ? "Sticker"
+        : (pinnedMessage.content?.trim() || pinnedMessage.attachment?.name || "Archivo adjunto"))
     : "";
   const canPin = canPinMessages(selectedChat, userId);
+  // Se evalúa en cada render; el timeout de vencimiento fuerza renders para que
+  // «Editar» desaparezca en cuanto se cumplen los 5 minutos.
+  const editNow = Date.now();
 
   if (view === "profile") return <ProfileView onBack={() => setView("chat")} onLogout={onLogout} />;
 
@@ -1901,18 +2183,21 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       <aside className={`w-full flex-col border-r bg-card md:flex md:w-80 md:flex-shrink-0 ${selectedChat ? "hidden" : "flex"}`} aria-label="Conversaciones">
         <header className="border-b p-4">
           <div className="mb-4 flex items-center justify-between gap-3">
-            <div><p className="text-sm text-muted-foreground">Mensajería privada</p><h1 className="text-xl font-semibold">NexoChat</h1></div>
+            <div className="flex items-center gap-2.5"><AppIcon name="home" className="h-9 w-9" /><div><p className="text-sm text-muted-foreground">Mensajería privada</p><h1 className="text-xl font-semibold">NexoChat</h1></div></div>
             <div className="flex gap-1">
               <ThemeToggle />
               <Button type="button" variant="ghost" size="icon" onClick={toggleSound} aria-pressed={soundEnabled} aria-label={soundEnabled ? "Silenciar sonido de notificaciones" : "Activar sonido de notificaciones"}>
-                {soundEnabled ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
+                <span className="relative inline-flex">
+                  <AppIcon name="notificacion" className={`h-5 w-5 ${soundEnabled ? "" : "opacity-50"}`} />
+                  {!soundEnabled && <span aria-hidden="true" className="absolute left-1/2 top-1/2 h-[2px] w-6 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded bg-current" />}
+                </span>
               </Button>
-              <Button type="button" variant="outline" size="icon" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }} aria-label="Crear grupo"><Users className="h-4 w-4" /></Button>
-              <Button type="button" variant="ghost" size="icon" onClick={() => setView("profile")} aria-label="Abrir perfil"><CircleUserRound className="h-5 w-5" /></Button>
+              <Button type="button" variant="outline" size="icon" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }} aria-label="Crear grupo"><AppIcon name="grupo" className="h-5 w-5" /></Button>
+              <Button type="button" variant="ghost" size="icon" onClick={() => setView("profile")} aria-label="Abrir perfil"><AppIcon name="perfil" className="h-5 w-5" /></Button>
             </div>
           </div>
           <label className="sr-only" htmlFor="chat-search">Buscar personas por nombre o correo</label>
-          <div className="relative"><Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input id="chat-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar personas" className="pl-9" autoComplete="off" /></div>
+          <div className="relative"><AppIcon name="buscar" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" /><Input id="chat-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar personas" className="pl-9" autoComplete="off" /></div>
           <p className="mt-2 text-xs text-muted-foreground">La búsqueda acepta nombre o correo. En resultados sólo se muestra el nombre, la foto y el estado.</p>
         </header>
         {!connected && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Sin conexión en tiempo real. Se actualizará al reconectar.</p>}
@@ -1927,13 +2212,13 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         </div> : <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {loadingChats && <p role="status" className="p-3 text-sm text-muted-foreground">Cargando conversaciones…</p>}
           {chatsError && <div className="p-3"><p role="alert" className="text-sm">{chatsError}</p><Button variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar</Button></div>}
-          {!loadingChats && !chatsError && chats.length === 0 && <div className="p-5 text-center"><MessageCircle className="mx-auto mb-3 h-8 w-8 text-muted-foreground" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
+          {!loadingChats && !chatsError && chats.length === 0 && <div className="p-5 text-center"><AppIcon name="conversacion" className="mx-auto mb-3 h-10 w-10" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
           <ul className="space-y-1">{chats.map((chat) => {
             const other = chat.participants.find((person) => person.id !== userId);
             const title = chat.name ?? other?.name ?? "Conversación";
             return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted" : ""}`}>
-              <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <Users className="h-5 w-5" /> : title.slice(0, 1)} />
-              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))))}</span></span>
+              <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <AppIcon name="grupo" className="h-6 w-6" /> : title.slice(0, 1)} />
+              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.view_once ? "Mensaje de una sola vez" : chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))))}</span></span>
             </button></li>;
           })}</ul>
         </div>}
@@ -1954,7 +2239,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           <header className="flex items-center justify-between gap-3 border-b bg-card px-3 py-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-3">
               <Button type="button" variant="ghost" size="icon" className="md:hidden" onClick={() => setSelectedChat(null)} aria-label="Volver a conversaciones"><ArrowLeft className="h-5 w-5" /></Button>
-              <ProtectedAvatar scope={selectedChat.is_group ? "conversation" : "user"} resourceId={selectedChat.is_group ? selectedChat.id : selectedChat.participants.find((person) => person.id !== userId)?.id ?? selectedChat.id} avatarUrl={selectedChat.is_group ? selectedChat.avatar_url : selectedChat.participants.find((person) => person.id !== userId)?.avatar_url} className="h-10 w-10" fallback={selectedChat.is_group ? <Users className="h-5 w-5" /> : currentTitle.slice(0, 1)} />
+              <ProtectedAvatar scope={selectedChat.is_group ? "conversation" : "user"} resourceId={selectedChat.is_group ? selectedChat.id : selectedChat.participants.find((person) => person.id !== userId)?.id ?? selectedChat.id} avatarUrl={selectedChat.is_group ? selectedChat.avatar_url : selectedChat.participants.find((person) => person.id !== userId)?.avatar_url} className="h-10 w-10" fallback={selectedChat.is_group ? <AppIcon name="grupo" className="h-6 w-6" /> : currentTitle.slice(0, 1)} />
               <div className="min-w-0"><h2 className="truncate font-semibold">{currentTitle}</h2><p className="text-xs text-muted-foreground">{selectedChat.is_group ? `${selectedChat.participants.length} participantes` : presenceText(isPersonOnline(selectedChat.participants.find((person) => person.id !== userId))) || "Conversación privada"}{archived ? " · solo lectura" : ""}</p></div>
             </div>
             <div className="flex items-center gap-2">
@@ -1979,6 +2264,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           {deleteError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{deleteError}</p>}
           {reactionError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{reactionError}</p>}
           {pinError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{pinError}</p>}
+          {viewOnceError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{viewOnceError}</p>}
           <div className="relative flex min-h-0 flex-1 flex-col">
           {pinnedMessage && (
             <div
@@ -2038,7 +2324,11 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               {messages.map((message) => {
                 const own = message.user_id === userId;
                 const ownerName = message.user?.name ?? "participante";
-                const stickerMessage = Boolean(message.sticker) || message.type === "sticker";
+                const isViewOnce = message.view_once === true;
+                const editing = editingId === message.id;
+                const canEdit = canEditMessage(message, selectedChat, userId, editNow);
+                const stickerMessage = !isViewOnce && (Boolean(message.sticker) || message.type === "sticker");
+                const viewOnceBusy = viewOnceRevealId === message.id;
                 const isPinned = pinnedMessageId === message.id;
                 const quoted = message.reply_to_message_id
                   ? messages.find((candidate) => candidate.id === message.reply_to_message_id)
@@ -2071,7 +2361,71 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                     {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${stickerMessage ? "border-primary bg-background/70" : own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
                       {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{quotedText}</span></> : <span>Mensaje citado no disponible</span>}
                     </button>}
-                    {stickerMessage ? (
+                    {editing ? (
+                      <form onSubmit={(event) => void handleSaveEdit(event, message)} className="space-y-2">
+                        <label className="sr-only" htmlFor={`edit-message-${message.id}`}>Editar mensaje</label>
+                        <textarea
+                          id={`edit-message-${message.id}`}
+                          autoFocus
+                          rows={2}
+                          maxLength={1000}
+                          value={editDraft}
+                          onChange={(event) => setEditDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key !== "Escape") return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            cancelEdit();
+                          }}
+                          className="w-full resize-none rounded-md border bg-background px-2 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        />
+                        {editError && (
+                          <p role="alert" className="rounded-md bg-background/90 px-2 py-1 text-xs text-destructive">{editError}</p>
+                        )}
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-inherit opacity-80 hover:opacity-100"
+                            disabled={editSaving}
+                            onClick={cancelEdit}
+                          >
+                            Cancelar
+                          </Button>
+                          <Button type="submit" variant="secondary" size="sm" className="h-7 px-2" disabled={editSaving}>
+                            {editSaving ? "Guardando…" : "Guardar"}
+                          </Button>
+                        </div>
+                      </form>
+                    ) : isViewOnce ? (
+                      own ? (
+                        <div className="space-y-1 text-sm">
+                          <p className="flex items-center gap-2 font-medium">
+                            <Eye className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                            <span>Enviado · una sola vez</span>
+                          </p>
+                          <p className="text-xs opacity-80">{message.viewed ? "Visto" : "No visto"}</p>
+                        </div>
+                      ) : message.viewed ? (
+                        <p className="flex items-center gap-2 text-sm opacity-80">
+                          <Eye className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                          <span>Mensaje ya visto</span>
+                        </p>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label="Mensaje de una sola vez · Toca para ver"
+                          aria-busy={viewOnceBusy || undefined}
+                          disabled={viewOnceBusy}
+                          onClick={() => void revealViewOnce(message)}
+                          className="flex items-center gap-2 rounded-md border border-current/25 px-2 py-1.5 text-left text-sm font-medium hover:bg-current/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-70"
+                        >
+                          <Eye className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                          <span>Mensaje de una sola vez · Toca para ver</span>
+                        </button>
+                      )
+                    ) : stickerMessage ? (
                       message.sticker ? (
                         <StickerMessage
                           sticker={message.sticker}
@@ -2144,40 +2498,61 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                         )}
                       </>
                     )}
-                    <MessageReactionChips
-                      reactions={message.reactions ?? []}
-                      archived={archived}
-                      busy={reactionBusyIds.has(message.id)}
-                      onToggle={(emoji) => void handleReaction(message, emoji)}
-                    />
-                    <div className={`mt-2 flex items-center justify-between gap-4 text-[11px] ${stickerMessage ? "text-muted-foreground" : own ? "text-primary-foreground/75" : "text-muted-foreground"}`}>
-                      <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
-                      {!archived && <div className="flex items-center gap-1">
-                        <ReactionPicker
-                          ownerName={message.user?.name ?? "participante"}
-                          disabled={reactionBusyIds.has(message.id)}
-                          boundaryRef={messagesSectionRef}
-                          onOpenChange={setReactionPickerOpen}
-                          onSelect={(emoji) => void handleReaction(message, emoji)}
+                    {!editing && (
+                      <>
+                        <MessageReactionChips
+                          reactions={message.reactions ?? []}
+                          archived={archived}
+                          busy={reactionBusyIds.has(message.id)}
+                          onToggle={(emoji) => void handleReaction(message, emoji)}
                         />
-                        {canPin && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
-                            aria-label={isPinned ? `Dejar de fijar mensaje de ${ownerName}` : `Fijar mensaje de ${ownerName}`}
-                            aria-pressed={isPinned}
-                            disabled={pinBusy}
-                            onClick={() => void handlePin(message)}
-                          >
-                            <Pin className="h-4 w-4" aria-hidden="true" />
-                            <span aria-hidden="true" className="hidden sm:inline">{isPinned ? "Dejar de fijar" : "Fijar"}</span>
-                          </Button>
-                        )}
-                        <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>Responder</Button>
-                      </div>}
-                    </div>
+                        <div className={`mt-2 flex items-center justify-between gap-4 text-[11px] ${stickerMessage ? "text-muted-foreground" : own ? "text-primary-foreground/75" : "text-muted-foreground"}`}>
+                          <span className="flex items-center gap-1">
+                            <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+                            {message.edited_at && (
+                              <span title={editedTitle(message.edited_at)}>editado</span>
+                            )}
+                          </span>
+                          {!archived && <div className="flex items-center gap-1">
+                            <ReactionPicker
+                              ownerName={message.user?.name ?? "participante"}
+                              disabled={reactionBusyIds.has(message.id)}
+                              boundaryRef={messagesSectionRef}
+                              onOpenChange={setReactionPickerOpen}
+                              onSelect={(emoji) => void handleReaction(message, emoji)}
+                            />
+                            {canEdit && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+                                aria-label={`Editar mensaje de ${ownerName}`}
+                                onClick={() => startEdit(message)}
+                              >
+                                Editar
+                              </Button>
+                            )}
+                            {canPin && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+                                aria-label={isPinned ? `Dejar de fijar mensaje de ${ownerName}` : `Fijar mensaje de ${ownerName}`}
+                                aria-pressed={isPinned}
+                                disabled={pinBusy}
+                                onClick={() => void handlePin(message)}
+                              >
+                                <Pin className="h-4 w-4" aria-hidden="true" />
+                                <span aria-hidden="true" className="hidden sm:inline">{isPinned ? "Dejar de fijar" : "Fijar"}</span>
+                              </Button>
+                            )}
+                            <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>Responder</Button>
+                          </div>}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </article>
                 </Fragment>;
@@ -2211,7 +2586,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           </div>
           {downloadingError && <p role="alert" className="border-t px-4 py-2 text-sm text-destructive">{downloadingError}</p>}
           {archived ? <div className="border-t bg-card p-4"><p className="text-center text-sm text-muted-foreground">Este grupo está archivado. El historial y los archivos siguen disponibles en modo de lectura.</p></div> : <form onSubmit={handleSend} className="relative border-t bg-card p-3 sm:p-4">
-            {replyTo && <div className="mb-2 flex items-start justify-between gap-3 rounded-md border-l-2 border-primary bg-muted/50 p-2 text-sm"><div className="min-w-0"><p className="font-medium">Respondiendo a {replyTo.user?.name ?? "participante"}</p><p className="truncate text-muted-foreground">{replyTo.content || "Archivo adjunto"}</p></div><Button type="button" size="icon" variant="ghost" aria-label="Cancelar respuesta" onClick={() => setReplyTo(null)}><X className="h-4 w-4" /></Button></div>}
+            {replyTo && <div className="mb-2 flex items-start justify-between gap-3 rounded-md border-l-2 border-primary bg-muted/50 p-2 text-sm"><div className="min-w-0"><p className="font-medium">Respondiendo a {replyTo.user?.name ?? "participante"}</p><p className="truncate text-muted-foreground">{replyTo.view_once ? "Mensaje de una sola vez" : (replyTo.content || "Archivo adjunto")}</p></div><Button type="button" size="icon" variant="ghost" aria-label="Cancelar respuesta" onClick={() => setReplyTo(null)}><X className="h-4 w-4" /></Button></div>}
             {selectedFile && <div className="mb-2 flex items-start gap-3 rounded-md border bg-muted/40 p-2 text-sm">
               {selectedFile.type.startsWith("image/") && previewUrl ? (
                 <img src={previewUrl} alt={`Vista previa de ${selectedFile.name}`} className="h-20 w-20 flex-shrink-0 rounded-md object-cover" />
@@ -2226,24 +2601,30 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               </div>
               <Button type="button" variant="ghost" size="icon" aria-label="Quitar archivo adjunto" onClick={clearSelectedFile}><X className="h-4 w-4" /></Button>
             </div>}
+            {viewOnce && (
+              <p role="status" className="mb-2 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                Modo «Ver una sola vez» activo: envía texto o una imagen. El mensaje se ocultará tras verse una vez.
+              </p>
+            )}
             {stickerNotice && <p role="status" className="mb-2 text-sm text-emerald-700 dark:text-emerald-400">{stickerNotice}</p>}
             {composerError && <p role="alert" className="mb-2 text-sm text-destructive">{composerError}</p>}
             {uploadProgress !== null && <p role="status" className="mb-2 text-sm">Subiendo archivo: {uploadProgress}%</p>}
             <div className="flex items-end gap-2">
-              <div className="flex gap-1">
+              <div className="flex shrink-0 items-center gap-0 rounded-full border border-border/70 bg-muted/40 p-0.5">
                 <div className="relative" ref={stickerPanelRef}>
                   <Button
                     ref={stickerTriggerRef}
                     type="button"
                     variant="ghost"
                     size="icon"
+                    className="h-8 w-8 rounded-full"
                     aria-label="Stickers"
                     aria-expanded={stickerPanelOpen}
                     aria-haspopup="dialog"
-                    disabled={sending}
+                    disabled={sending || viewOnce}
                     onClick={() => setStickerPanelOpen((open) => !open)}
                   >
-                    <StickerIcon className="h-5 w-5" aria-hidden="true" />
+                    <StickerIcon className="h-4 w-4" aria-hidden="true" />
                   </Button>
                   {stickerPanelOpen && (
                     <StickerPanel
@@ -2264,16 +2645,16 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                   )}
                 </div>
                 <input ref={fileInputRef} className="sr-only" type="file" accept={ATTACHMENT_ACCEPT} aria-label="Adjuntar archivo" onChange={chooseAttachment} />
-                <Button type="button" variant="ghost" size="icon" aria-label="Adjuntar un archivo" disabled={sending || Boolean(selectedFile)} onClick={() => fileInputRef.current?.click()}><ImagePlus className="h-5 w-5" /></Button>
+                <Button type="button" variant="ghost" size="icon" className="h-8 w-8 rounded-full" aria-label="Adjuntar un archivo" disabled={sending || Boolean(selectedFile)} onClick={() => fileInputRef.current?.click()}><ImagePlus className="h-4 w-4" aria-hidden="true" /></Button>
                 <div className="relative" ref={emojiPanelRef}>
-                  <Button type="button" variant="ghost" aria-expanded={emojiOpen} aria-haspopup="dialog" aria-label="Insertar emoji" onClick={() => setEmojiOpen((open) => !open)}>😊</Button>
+                  <Button type="button" variant="ghost" size="icon" className="h-8 w-8 rounded-full" aria-expanded={emojiOpen} aria-haspopup="dialog" aria-label="Insertar emoji" onClick={() => setEmojiOpen((open) => !open)}><span aria-hidden="true" className="text-base">😊</span></Button>
                   {emojiOpen && <div role="dialog" aria-label="Selector de emojis" className="absolute bottom-12 left-0 z-30 grid w-52 grid-cols-4 gap-1 rounded-lg border bg-popover p-2 shadow-lg">
                     {EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`Insertar emoji ${emoji}`} className="rounded p-2 text-xl hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
                   </div>}
                 </div>
                 {/* La `key` remonta el grabador al cambiar de conversación: se
                     detiene el micrófono y se libera la vista previa local. */}
-                <AudioRecorder key={selectedChat.id} disabled={sending} onSend={handleSendAudio} />
+                <AudioRecorder key={selectedChat.id} disabled={sending || viewOnce} onSend={handleSendAudio} />
               </div>
               <div ref={mentionContainerRef} className="relative flex min-w-0 flex-1 items-end">
                 <label className="sr-only" htmlFor="message-composer">Escribe un mensaje</label>
@@ -2330,11 +2711,27 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                   </div>
                 )}
               </div>
+              <Button
+                type="button"
+                variant={viewOnce ? "secondary" : "ghost"}
+                size="icon"
+                className={`h-8 w-8 flex-shrink-0 ${viewOnce ? "ring-2 ring-primary" : ""}`}
+                aria-label="Ver una sola vez"
+                aria-pressed={viewOnce}
+                disabled={sending}
+                onClick={() => {
+                  const next = !viewOnce;
+                  setViewOnce(next);
+                  setComposerError(null);
+                  if (next) setStickerPanelOpen(false);
+                }}
+              >
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              </Button>
               <Button type="submit" size="icon" aria-label="Enviar mensaje" disabled={sending || (!composer.trim() && !selectedFile)}><Send className="h-4 w-4" /></Button>
             </div>
-            <p className="mt-2 text-xs text-muted-foreground">Enter envía · Alt+Enter (o Shift+Enter) salta de línea · Tab confirma menciones. Puedes grabar una nota de voz de hasta 2 minutos. Un archivo por mensaje · máximo 25 MiB · JPEG, PNG, WebP, MP4, WebM, MP3, OGG, WAV, PDF, TXT, CSV, DOCX, XLSX o PPTX.</p>
           </form>}
-        </> : <div className="hidden flex-1 flex-col items-center justify-center p-8 text-center md:flex"><MessageCircle className="mb-4 h-12 w-12 text-muted-foreground" /><h2 className="text-lg font-semibold">Tus conversaciones, en privado</h2><p className="mt-2 max-w-sm text-sm text-muted-foreground">Selecciona un chat o busca a una persona para comenzar.</p></div>}
+        </> : <div className="hidden flex-1 flex-col items-center justify-center p-8 text-center md:flex"><AppIcon name="mensaje" className="mb-4 h-16 w-16" /><h2 className="text-lg font-semibold">Tus conversaciones, en privado</h2><p className="mt-2 max-w-sm text-sm text-muted-foreground">Selecciona un chat o busca a una persona para comenzar.</p></div>}
       </section>
 
       {groupPanelOpen && selectedChat?.is_group && userId !== undefined && <GroupProfilePanel chat={selectedChat} userId={userId} refreshKey={transferVersion} onClose={() => setGroupPanelOpen(false)} onUpdated={(updated) => {
@@ -2368,6 +2765,15 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           onClose={closeStickerCreate}
           onCreated={handleStickerCreated}
           onSessionExpired={handleSessionExpired}
+        />
+      )}
+
+      {viewOnceModal && (
+        <ViewOnceDialog
+          messageId={viewOnceModal.messageId}
+          content={viewOnceModal.content}
+          attachment={viewOnceModal.attachment}
+          onClose={closeViewOnceModal}
         />
       )}
     </main>

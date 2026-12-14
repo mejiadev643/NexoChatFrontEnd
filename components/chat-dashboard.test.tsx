@@ -21,6 +21,9 @@ const mocks = vi.hoisted(() => ({
   pinMessage: vi.fn(),
   unpinMessage: vi.fn(),
   deleteConversation: vi.fn(),
+  editMessage: vi.fn(),
+  viewOnceMessage: vi.fn(),
+  downloadViewOnceAttachment: vi.fn(),
   fetchUserAvatar: vi.fn(),
   fetchConversationAvatar: vi.fn(),
   echo: vi.fn(),
@@ -49,6 +52,9 @@ vi.mock("@/services/chats", () => ({
   pinMessage: mocks.pinMessage,
   unpinMessage: mocks.unpinMessage,
   deleteConversation: mocks.deleteConversation,
+  editMessage: mocks.editMessage,
+  viewOnceMessage: mocks.viewOnceMessage,
+  downloadViewOnceAttachment: mocks.downloadViewOnceAttachment,
   fetchUserAvatar: mocks.fetchUserAvatar,
   fetchConversationAvatar: mocks.fetchConversationAvatar,
   fetchGroupProfile: mocks.profile,
@@ -119,6 +125,9 @@ beforeEach(() => {
   mocks.pinMessage.mockReset();
   mocks.unpinMessage.mockReset();
   mocks.deleteConversation.mockReset().mockResolvedValue(undefined);
+  mocks.editMessage.mockReset();
+  mocks.viewOnceMessage.mockReset();
+  mocks.downloadViewOnceAttachment.mockReset();
   mocks.fetchUserAvatar.mockReset().mockResolvedValue(new Blob(["avatar"], { type: "image/png" }));
   mocks.fetchConversationAvatar.mockReset().mockResolvedValue(new Blob(["avatar"], { type: "image/png" }));
   mocks.profile.mockReset().mockResolvedValue(undefined);
@@ -3249,5 +3258,386 @@ describe("panel de conversaciones", () => {
     expect(await screen.findByRole("link", {
       name: "Abrir enlace: Entrante (se abre en una pestaña nueva)",
     })).toHaveAttribute("href", "https://ejemplo.test/entrante");
+  });
+
+  it("edita un mensaje propio reciente, guarda con PATCH y muestra «editado»", async () => {
+    const createdAt = new Date(Date.now() - 30_000).toISOString();
+    const ownMessage = sampleMessage({
+      id: 44,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "Texto original",
+      created_at: createdAt,
+    });
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([ownMessage]);
+    mocks.editMessage.mockResolvedValue({
+      ...ownMessage,
+      content: "Texto actualizado",
+      edited_at: "2026-12-14T12:05:00.000Z",
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Texto original");
+    await user.click(screen.getByRole("button", { name: "Editar mensaje de Cuenta" }));
+
+    const editor = screen.getByLabelText("Editar mensaje") as HTMLTextAreaElement;
+    expect(editor).toHaveValue("Texto original");
+    await user.clear(editor);
+    await user.type(editor, "Texto actualizado");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+
+    await waitFor(() => expect(mocks.editMessage).toHaveBeenCalledWith(44, "Texto actualizado"));
+    expect(await screen.findByText("Texto actualizado")).toBeInTheDocument();
+    expect(screen.queryByText("Texto original")).not.toBeInTheDocument();
+    expect(screen.getByText("editado")).toHaveAttribute("title", expect.stringContaining("Editado"));
+  });
+
+  it("muestra un error accesible si editar responde 422 fuera de plazo y permite cancelar", async () => {
+    const createdAt = new Date(Date.now() - 30_000).toISOString();
+    const ownMessage = sampleMessage({
+      id: 44,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "Texto original",
+      created_at: createdAt,
+    });
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([ownMessage]);
+    mocks.editMessage.mockRejectedValue({ response: { status: 422 } });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Texto original");
+    await user.click(screen.getByRole("button", { name: "Editar mensaje de Cuenta" }));
+    const editor = screen.getByLabelText("Editar mensaje");
+    await user.clear(editor);
+    await user.type(editor, "Fuera de plazo");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("el plazo de 5 minutos expiró");
+    await user.click(screen.getByRole("button", { name: "Cancelar" }));
+    expect(screen.getByText("Texto original")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Editar mensaje")).not.toBeInTheDocument();
+  });
+
+  it("oculta Editar fuera de plazo, en mensajes ajenos, view-once o archivados, y lo retira al vencer", async () => {
+    const recent = new Date(Date.now() - 30_000).toISOString();
+    const old = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 41, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "Antiguo", created_at: old }),
+      sampleMessage({ id: 42, user_id: 8, content: "Ajeno", created_at: recent }),
+      sampleMessage({ id: 43, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "", created_at: recent, view_once: true, viewed: false }),
+    ]);
+    const user = userEvent.setup();
+    const firstView = render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Antiguo");
+    expect(screen.queryByRole("button", { name: /Editar mensaje/ })).not.toBeInTheDocument();
+    expect(screen.getByText("Enviado · una sola vez")).toBeInTheDocument();
+    firstView.unmount();
+
+    const archivedChat = { ...directChat, archived_at: "2026-01-02T00:00:00Z" };
+    mocks.fetchChats.mockResolvedValue([archivedChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 44, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "Reciente", created_at: recent }),
+    ]);
+    const secondView = render(<ChatDashboard onLogout={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Reciente");
+    expect(screen.queryByRole("button", { name: /Editar mensaje/ })).not.toBeInTheDocument();
+    secondView.unmount();
+
+    // Vencimiento exacto del plazo con temporizador.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T12:00:00.000Z"));
+    const almostExpired = new Date(Date.now() - (4 * 60 + 59) * 1000).toISOString();
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 45, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "Por vencer", created_at: almostExpired }),
+    ]);
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Ana Prueba/ }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Por vencer")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Editar mensaje de Cuenta" })).toBeInTheDocument();
+
+    await act(async () => { vi.advanceTimersByTime(2000); });
+    expect(screen.queryByRole("button", { name: "Editar mensaje de Cuenta" })).not.toBeInTheDocument();
+  });
+
+  it("actualiza contenido y edited_at con el evento message.edited y muestra «editado»", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.echo.mockReturnValue(echo);
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([sampleMessage({ id: 44, content: "Antes del evento" })]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await waitFor(() => expect(handlers.has("conversation.10:.message.edited")).toBe(true));
+    const onEdited = handlers.get("conversation.10:.message.edited")!;
+
+    // Otro chat o mensaje no cargado: se ignora.
+    act(() => onEdited({ conversation_id: 99, message_id: 44, content: "Otro", edited_at: "2026-12-14T12:00:00Z" }));
+    act(() => onEdited({ conversation_id: 10, message_id: 999, content: "Inexistente", edited_at: "2026-12-14T12:00:00Z" }));
+    expect(screen.getByText("Antes del evento")).toBeInTheDocument();
+
+    act(() => onEdited({
+      conversation_id: 10,
+      message_id: 44,
+      content: "Después del evento",
+      edited_at: "2026-12-14T12:01:00.000Z",
+    }));
+
+    expect(await screen.findByText("Después del evento")).toBeInTheDocument();
+    expect(screen.queryByText("Antes del evento")).not.toBeInTheDocument();
+    expect(screen.getByText("editado")).toHaveAttribute("title", expect.stringContaining("Editado"));
+  });
+
+  it("alterna view-once, envía texto con view_once y se desactiva tras enviar", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.sendMessage.mockResolvedValue(sampleMessage({
+      id: 45,
+      conversation_id: 10,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "",
+      view_once: true,
+      viewed: false,
+    }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const toggle = screen.getByRole("button", { name: "Ver una sola vez" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/Modo «Ver una sola vez» activo/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Escribe un mensaje"), "Solo una vez");
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(10, {
+      content: "Solo una vez",
+      type: "text",
+      view_once: true,
+    }));
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
+    expect(screen.queryByText(/Modo «Ver una sola vez» activo/)).not.toBeInTheDocument();
+    expect(await screen.findByText("Enviado · una sola vez")).toBeInTheDocument();
+    expect(screen.queryByText("Solo una vez")).not.toBeInTheDocument();
+  });
+
+  it("envía una imagen view-once por multipart con view_once", async () => {
+    Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:foto"), configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.upload.mockResolvedValue(sampleMessage({
+      id: 46,
+      conversation_id: 10,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "",
+      type: "image",
+      view_once: true,
+      viewed: false,
+    }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await user.click(screen.getByRole("button", { name: "Ver una sola vez" }));
+    const image = new File(["img"], "foto.png", { type: "image/png" });
+    await user.upload(screen.getByLabelText("Adjuntar archivo"), image);
+    await user.type(screen.getByLabelText("Escribe un mensaje"), "Mira");
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    await waitFor(() => expect(mocks.upload).toHaveBeenCalledWith(
+      10,
+      image,
+      "Mira",
+      undefined,
+      expect.any(Function),
+      undefined,
+      true,
+    ));
+    expect(screen.getByRole("button", { name: "Ver una sola vez" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("rechaza adjuntos no imagen en view-once sin enviar", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const toggle = screen.getByRole("button", { name: "Ver una sola vez" });
+    await user.click(toggle);
+    const pdf = new File(["pdf"], "informe.pdf", { type: "application/pdf" });
+    await user.upload(screen.getByLabelText("Adjuntar archivo"), pdf);
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("sólo permiten texto o una imagen");
+    expect(mocks.upload).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("muestra la tarjeta propia de view-once y actualiza Visto/No visto con el payload y message.viewed", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.echo.mockReturnValue(echo);
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 44, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "", view_once: true, viewed: false }),
+      sampleMessage({ id: 45, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "", view_once: true, viewed: true }),
+    ]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const firstCard = (await screen.findByText("No visto")).closest("article")!;
+    const secondCard = screen.getByText("Visto").closest("article")!;
+    expect(within(firstCard).getByText("Enviado · una sola vez")).toBeInTheDocument();
+    expect(within(secondCard).getByText("Enviado · una sola vez")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Editar mensaje/ })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(handlers.has("conversation.10:.message.viewed")).toBe(true));
+    const onViewed = handlers.get("conversation.10:.message.viewed")!;
+    act(() => onViewed({ conversation_id: 99, message_id: 44 }));
+    expect(screen.getByText("No visto")).toBeInTheDocument();
+    act(() => onViewed({ conversation_id: 10, message_id: 44 }));
+
+    await waitFor(() => expect(screen.queryByText("No visto")).not.toBeInTheDocument());
+    expect(screen.getAllByText("Visto")).toHaveLength(2);
+  });
+
+  it("revela un view-once recibido en modal con imagen diferida, cierra con Escape y no permite reabrirlo", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.echo.mockReturnValue(echo);
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({
+        id: 44,
+        user_id: 8,
+        content: "",
+        type: "image",
+        view_once: true,
+        viewed: false,
+      }),
+    ]);
+    mocks.viewOnceMessage.mockResolvedValue({
+      content: "Texto secreto",
+      attachment: { name: "foto.png", mime_type: "image/png", size_bytes: 3, view_token: "tok" },
+    });
+    mocks.downloadViewOnceAttachment.mockResolvedValue(new Blob(["img"], { type: "image/png" }));
+    const createObjectURL = vi.fn(() => "blob:view-once");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: revokeObjectURL, configurable: true });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const reveal = await screen.findByRole("button", { name: "Mensaje de una sola vez · Toca para ver" });
+    expect(mocks.viewOnceMessage).not.toHaveBeenCalled();
+    expect(mocks.downloadViewOnceAttachment).not.toHaveBeenCalled();
+
+    await user.click(reveal);
+    await waitFor(() => expect(mocks.viewOnceMessage).toHaveBeenCalledWith(44));
+    const dialog = await screen.findByRole("dialog", { name: "Mensaje de una sola vez" });
+    expect(within(dialog).getByText("Texto secreto")).toBeInTheDocument();
+    await waitFor(() => expect(mocks.downloadViewOnceAttachment).toHaveBeenCalledWith(44, "tok"));
+    const image = await within(dialog).findByRole("img", { name: /foto.png/ });
+    expect(image).toHaveAttribute("src", "blob:view-once");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Mensaje ya visto")).toBeInTheDocument();
+    expect(screen.queryByText("Texto secreto")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mensaje de una sola vez · Toca para ver" })).not.toBeInTheDocument();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:view-once");
+    expect(mocks.viewOnceMessage).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(handlers.has("conversation.10:.message.viewed")).toBe(true));
+    // El evento de otro lector no oculta el view-once a un destinatario distinto.
+    act(() => handlers.get("conversation.10:.message.viewed")?.({ conversation_id: 10, message_id: 44 }));
+    expect(screen.getByText("Mensaje ya visto")).toBeInTheDocument();
+  });
+
+  it("muestra error accesible si el view-once ya fue visto o falla la petición", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 44, user_id: 8, content: "", view_once: true, viewed: false }),
+    ]);
+    mocks.viewOnceMessage.mockRejectedValue({ response: { status: 422 } });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await user.click(await screen.findByRole("button", { name: "Mensaje de una sola vez · Toca para ver" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Este mensaje ya fue visto.");
+    expect(await screen.findByText("Mensaje ya visto")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mensaje de una sola vez · Toca para ver" })).not.toBeInTheDocument();
+  });
+
+  it("en un grupo archivado permite ver un view-once pero no editar ni enviar", async () => {
+    const archivedGroup = { ...groupChat, archived_at: "2026-01-02T00:00:00Z" };
+    const recent = new Date(Date.now() - 30_000).toISOString();
+    mocks.fetchChats.mockResolvedValue([archivedGroup]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 44, conversation_id: 30, user_id: 1, user: { id: 1, name: "Cuenta" }, content: "Texto propio reciente", created_at: recent }),
+      sampleMessage({ id: 45, conversation_id: 30, user_id: 8, content: "", view_once: true, viewed: false }),
+    ]);
+    mocks.viewOnceMessage.mockResolvedValue({ content: "Secreto archivado", attachment: null });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    await screen.findByText("Texto propio reciente");
+    expect(screen.queryByRole("button", { name: /Editar mensaje/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enviar mensaje" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Ver una sola vez" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Mensaje de una sola vez · Toca para ver" }));
+    expect(await screen.findByRole("dialog", { name: "Mensaje de una sola vez" })).toHaveTextContent("Secreto archivado");
+    await user.click(screen.getByRole("button", { name: "Cerrar mensaje de una sola vez" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Mensaje ya visto")).toBeInTheDocument();
+  });
+
+  it("agrupa los iconos del composer en un bloque compacto sin perder etiquetas accesibles", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const stickers = screen.getByRole("button", { name: "Stickers" });
+    const attach = screen.getByRole("button", { name: "Adjuntar un archivo" });
+    const emoji = screen.getByRole("button", { name: "Insertar emoji" });
+    const mic = screen.getByRole("button", { name: "Grabar nota de voz" });
+    const group = attach.parentElement!;
+
+    expect(group.className).toContain("flex shrink-0 items-center gap-0 rounded-full border");
+    for (const button of [stickers, attach, emoji, mic]) {
+      expect(button.className).toContain("h-8 w-8");
+      expect(group.contains(button)).toBe(true);
+    }
+    expect(screen.getByRole("button", { name: "Ver una sola vez" })).toBeInTheDocument();
   });
 });

@@ -55,7 +55,7 @@ function StickerGrid({
               stickerId={sticker.id}
               imageUrl={sticker.image_url}
               alt={`Sticker ${sticker.id}`}
-              className="h-full w-full text-sm"
+              className="h-full w-full object-contain text-sm"
             />
           </button>
         </li>

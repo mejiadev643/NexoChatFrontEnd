@@ -11,13 +11,22 @@ import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { clampStickerOffset, drawStickerCrop, exportStickerBlob } from "@/lib/sticker-crop";
-import type { CropOffset } from "@/lib/sticker-crop";
+import {
+  STICKER_ASPECT_OPTIONS,
+  clampStickerOffset,
+  detectStickerAspect,
+  drawStickerCrop,
+  exportStickerBlob,
+  formatAspectRatio,
+  stickerOutputSize,
+} from "@/lib/sticker-crop";
+import type { CropOffset, StickerAspect } from "@/lib/sticker-crop";
 import {
   MAX_STICKER_BYTES,
   STICKER_ACCEPT,
-  STICKER_OUTPUT_SIZE,
   isAnimatedSticker,
+  isHorizontalSticker,
+  isVerticalSticker,
   stickerErrorMessage,
   validateStickerImage,
 } from "@/lib/stickers";
@@ -45,8 +54,22 @@ interface DragState {
   startX: number;
   startY: number;
   startOffset: CropOffset;
-  ratio: number;
+  ratioX: number;
+  ratioY: number;
 }
+
+function animatedAspectError(naturalWidth: number, naturalHeight: number): string {
+  const ratio = formatAspectRatio(naturalWidth, naturalHeight);
+  return ratio
+    ? `La proporción de la imagen (${ratio}) no es válida. Usa una imagen 4:4, 9:16 o 16:9.`
+    : "La proporción de la imagen no es válida. Usa una imagen 4:4, 9:16 o 16:9.";
+}
+
+const ASPECT_INPUT_KEYS: Record<StickerAspect, string> = {
+  "4:4": "square",
+  "9:16": "vertical",
+  "16:9": "horizontal",
+};
 
 export default function StickerCreateDialog({
   collections,
@@ -58,6 +81,8 @@ export default function StickerCreateDialog({
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [isAnimated, setIsAnimated] = useState(false);
   const [imageLoaded, setImageLoaded] = useState(false);
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+  const [aspect, setAspect] = useState<StickerAspect>("4:4");
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState<CropOffset>({ x: 0, y: 0 });
   const [destination, setDestination] = useState("favorites");
@@ -73,6 +98,14 @@ export default function StickerCreateDialog({
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const destinationId = useId();
   const newCollectionId = useId();
+  const aspectId = useId();
+
+  const outputSize = stickerOutputSize(aspect);
+  // Los animados no se recortan: se valida su proporción natural (3 % de tolerancia).
+  const animatedAspect = isAnimated && imageLoaded
+    ? detectStickerAspect(imageSize?.width ?? 0, imageSize?.height ?? 0)
+    : null;
+  const invalidAnimatedAspect = isAnimated && imageLoaded && !animatedAspect;
 
   // Enfoca el cierre al abrir y devuelve el foco al cerrar; Escape cierra sólo el modal.
   useEffect(() => {
@@ -100,6 +133,8 @@ export default function StickerCreateDialog({
   // Cada imagen nueva reinicia el encuadre y la selección de destino.
   useEffect(() => {
     setImageLoaded(false);
+    setImageSize(null);
+    setAspect("4:4");
     setZoom(1);
     setOffset({ x: 0, y: 0 });
     setDestination("favorites");
@@ -125,7 +160,7 @@ export default function StickerCreateDialog({
     return () => { cancelled = true; };
   }, [sourceFile]);
 
-  // Dibuja el recorte cada vez que cambia la imagen, el zoom o el arrastre.
+  // Dibuja el recorte cada vez que cambia la imagen, la proporción, el zoom o el arrastre.
   useEffect(() => {
     if (!imageLoaded || isAnimated) return;
     const canvas = canvasRef.current;
@@ -134,11 +169,11 @@ export default function StickerCreateDialog({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     try {
-      drawStickerCrop(ctx, image, zoom, offset, STICKER_OUTPUT_SIZE);
+      drawStickerCrop(ctx, image, zoom, offset, stickerOutputSize(aspect));
     } catch {
       setError("No se pudo mostrar la vista previa del recorte.");
     }
-  }, [imageLoaded, isAnimated, zoom, offset]);
+  }, [imageLoaded, isAnimated, zoom, offset, aspect]);
 
   const chooseImage = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -159,7 +194,16 @@ export default function StickerCreateDialog({
     setZoom(clampedZoom);
     const image = sourceImageRef.current;
     if (image && image.naturalWidth && image.naturalHeight) {
-      setOffset((current) => clampStickerOffset(current, image, clampedZoom, STICKER_OUTPUT_SIZE));
+      setOffset((current) => clampStickerOffset(current, image, clampedZoom, outputSize));
+    }
+  };
+
+  const changeAspect = (nextAspect: StickerAspect) => {
+    setAspect(nextAspect);
+    const image = sourceImageRef.current;
+    if (image && image.naturalWidth && image.naturalHeight) {
+      const nextSize = stickerOutputSize(nextAspect);
+      setOffset((current) => clampStickerOffset(current, image, zoom, nextSize));
     }
   };
 
@@ -170,7 +214,7 @@ export default function StickerCreateDialog({
       { x: current.x + deltaX, y: current.y + deltaY },
       image,
       zoom,
-      STICKER_OUTPUT_SIZE,
+      outputSize,
     ));
   };
 
@@ -187,7 +231,8 @@ export default function StickerCreateDialog({
       startX: event.clientX,
       startY: event.clientY,
       startOffset: offset,
-      ratio: rect.width > 0 ? STICKER_OUTPUT_SIZE / rect.width : 1,
+      ratioX: rect.width > 0 ? outputSize.width / rect.width : 1,
+      ratioY: rect.height > 0 ? outputSize.height / rect.height : 1,
     };
     setDragging(true);
   };
@@ -197,13 +242,13 @@ export default function StickerCreateDialog({
     if (!drag || drag.pointerId !== event.pointerId) return;
     const image = sourceImageRef.current;
     if (!image) return;
-    const deltaX = (event.clientX - drag.startX) * drag.ratio;
-    const deltaY = (event.clientY - drag.startY) * drag.ratio;
+    const deltaX = (event.clientX - drag.startX) * drag.ratioX;
+    const deltaY = (event.clientY - drag.startY) * drag.ratioY;
     setOffset(clampStickerOffset(
       { x: drag.startOffset.x + deltaX, y: drag.startOffset.y + deltaY },
       image,
       zoom,
-      STICKER_OUTPUT_SIZE,
+      outputSize,
     ));
   };
 
@@ -249,6 +294,14 @@ export default function StickerCreateDialog({
     setUploading(true);
     setError(null);
     try {
+      // Los animados se suben tal cual (sin recorte); sus dimensiones naturales
+      // deben ser 4:4, 9:16 o 16:9. Se valida antes de crear colecciones auxiliares.
+      const animated = await isAnimatedSticker(sourceFile).catch(() => false);
+      if (animated && !detectStickerAspect(image.naturalWidth, image.naturalHeight)) {
+        setError(animatedAspectError(image.naturalWidth, image.naturalHeight));
+        return;
+      }
+
       let collectionId: number | null = null;
       let isFavorite = false;
       if (destination === "favorites") {
@@ -260,8 +313,7 @@ export default function StickerCreateDialog({
         collectionId = Number(destination.replace("collection:", ""));
       }
 
-      // Los animados se suben tal cual; los estáticos pasan por el recorte 1:1.
-      const animated = await isAnimatedSticker(sourceFile).catch(() => false);
+      // Los estáticos pasan por el recorte de la proporción elegida (4:4, 9:16 o 16:9).
       let blob: Blob;
       if (animated) {
         blob = sourceFile;
@@ -269,7 +321,8 @@ export default function StickerCreateDialog({
         blob = await exportStickerBlob(
           image,
           zoom,
-          clampStickerOffset(offset, image, zoom, STICKER_OUTPUT_SIZE),
+          clampStickerOffset(offset, image, zoom, outputSize),
+          outputSize,
         );
         if (blob.size > MAX_STICKER_BYTES) {
           setError("El sticker recortado supera 2.5 MiB. Prueba con otra imagen.");
@@ -372,9 +425,14 @@ export default function StickerCreateDialog({
               aria-hidden="true"
               data-sticker-source="true"
               className="sr-only"
-              onLoad={() => setImageLoaded(true)}
+              onLoad={(event) => {
+                const loaded = event.currentTarget;
+                setImageSize({ width: loaded.naturalWidth, height: loaded.naturalHeight });
+                setImageLoaded(true);
+              }}
               onError={() => {
                 setImageLoaded(false);
+                setImageSize(null);
                 setError("No se pudo cargar la imagen. Prueba con otro archivo.");
               }}
             />
@@ -384,19 +442,63 @@ export default function StickerCreateDialog({
                 <img
                   src={sourceUrl}
                   alt="Vista previa del sticker animado"
-                  className="h-64 w-64 max-w-full rounded-lg border bg-muted object-contain"
+                  className={
+                    isVerticalSticker(imageSize)
+                      ? "h-80 w-auto max-w-full rounded-lg border bg-muted object-contain"
+                      : isHorizontalSticker(imageSize)
+                        ? "aspect-video w-64 max-w-full rounded-lg border bg-muted object-contain"
+                        : "h-64 w-64 max-w-full rounded-lg border bg-muted object-contain"
+                  }
                 />
+                {imageLoaded && imageSize && (
+                  animatedAspect ? (
+                    <p role="status" className="text-center text-xs text-muted-foreground">
+                      Proporción detectada: {animatedAspect}
+                    </p>
+                  ) : (
+                    <p role="alert" className="text-center text-sm text-destructive">
+                      {animatedAspectError(imageSize.width, imageSize.height)}
+                    </p>
+                  )
+                )}
                 <p role="status" className="text-center text-xs text-muted-foreground">
                   Los stickers animados se guardan sin recorte
                 </p>
               </div>
             ) : (
               <>
+                <fieldset className="rounded-lg border p-3">
+                  <legend className="px-1 text-sm font-medium">Proporción</legend>
+                  <div className="flex flex-wrap gap-x-4 gap-y-2">
+                    {STICKER_ASPECT_OPTIONS.map((option) => {
+                      const size = stickerOutputSize(option.value);
+                      const inputId = `${aspectId}-${ASPECT_INPUT_KEYS[option.value]}`;
+                      return (
+                        <div key={option.value} className="flex items-center gap-2">
+                          <input
+                            id={inputId}
+                            type="radio"
+                            name="sticker-aspect"
+                            value={option.value}
+                            checked={aspect === option.value}
+                            disabled={uploading}
+                            onChange={() => changeAspect(option.value)}
+                          />
+                          <label htmlFor={inputId} className="text-sm">{option.label}</label>
+                          <span className="text-xs text-muted-foreground">
+                            {size.width} × {size.height} px
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+
                 <div className="flex flex-col items-center gap-3">
                   <canvas
                     ref={canvasRef}
-                    width={STICKER_OUTPUT_SIZE}
-                    height={STICKER_OUTPUT_SIZE}
+                    width={outputSize.width}
+                    height={outputSize.height}
                     tabIndex={0}
                     aria-label="Vista previa del recorte"
                     onPointerDown={handlePointerDown}
@@ -404,12 +506,18 @@ export default function StickerCreateDialog({
                     onPointerUp={endDrag}
                     onPointerCancel={endDrag}
                     onKeyDown={handleCanvasKeyDown}
-                    className={`aspect-square w-64 max-w-full touch-none rounded-lg border bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
+                    className={`${
+                      aspect === "9:16"
+                        ? "aspect-[9/16] w-44"
+                        : aspect === "16:9"
+                          ? "aspect-video w-64"
+                          : "aspect-square w-64"
+                    } max-w-full touch-none rounded-lg border bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                       dragging ? "cursor-grabbing" : "cursor-grab"
                     }`}
                   />
                   <p className="text-center text-xs text-muted-foreground">
-                    Arrastra la imagen o usa las flechas para encuadrar el cuadrado 1:1. Se guardará en {STICKER_OUTPUT_SIZE} × {STICKER_OUTPUT_SIZE} px.
+                    Arrastra la imagen o usa las flechas para encuadrar en proporción {aspect}. Se guardará en {outputSize.width} × {outputSize.height} px.
                   </p>
                 </div>
 
@@ -502,7 +610,7 @@ export default function StickerCreateDialog({
           <Button type="button" variant="ghost" disabled={uploading} onClick={onClose}>
             Cancelar
           </Button>
-          <Button type="submit" disabled={uploading || !imageLoaded}>
+          <Button type="submit" disabled={uploading || !imageLoaded || invalidAnimatedAspect}>
             {uploading ? "Guardando…" : "Guardar sticker"}
           </Button>
         </footer>

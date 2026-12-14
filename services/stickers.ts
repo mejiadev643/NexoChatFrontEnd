@@ -7,6 +7,8 @@ export interface Sticker {
   image_url: string | null;
   is_favorite: boolean;
   collection_id: number | null;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface StickerCollection {
@@ -23,6 +25,8 @@ export interface StickerLibrary {
 export interface StickerRef {
   id: number;
   image_url: string | null;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface StickerUpdate {
@@ -38,6 +42,13 @@ export interface StickerCopyOptions {
 export interface StickerCreateOptions {
   collectionId?: number | null;
   isFavorite?: boolean;
+}
+
+// Dimensiones (spec 018): enteros positivos o null. Cualquier otro valor se descarta.
+function normalizeStickerDimension(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const dimension = Number(value);
+  return Number.isInteger(dimension) && dimension > 0 ? dimension : null;
 }
 
 // Normalización con allowlist: descarta cualquier campo extra que envíe el backend.
@@ -60,6 +71,8 @@ export function normalizeSticker(raw: unknown): Sticker | null {
     collection_id: Number.isInteger(collectionId) && (collectionId as number) > 0
       ? (collectionId as number)
       : null,
+    width: normalizeStickerDimension(candidate.width),
+    height: normalizeStickerDimension(candidate.height),
   };
 }
 
@@ -71,7 +84,12 @@ export function normalizeStickerRef(raw: unknown): StickerRef | null {
   const imageUrl = typeof candidate.image_url === "string" && candidate.image_url.trim()
     ? candidate.image_url
     : null;
-  return { id, image_url: imageUrl };
+  return {
+    id,
+    image_url: imageUrl,
+    width: normalizeStickerDimension(candidate.width),
+    height: normalizeStickerDimension(candidate.height),
+  };
 }
 
 function requireSticker(raw: unknown): Sticker {

@@ -52,6 +52,9 @@ export interface Chat {
     content: string;
     type: string;
     created_at: string;
+    edited_at?: string | null;
+    view_once?: boolean;
+    viewed?: boolean;
     // El contrato incluye el agregado sin identidades de terceros.
     reactions?: MessageReaction[];
     sticker?: MessageSticker | null;

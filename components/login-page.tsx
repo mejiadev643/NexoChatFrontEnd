@@ -11,7 +11,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { MessageCircle } from "lucide-react";
+import AppIcon from "@/components/app-icon";
 
 interface LoginPageProps {
   onLogin: (email: string, password: string) => Promise<void>;
@@ -69,9 +69,7 @@ export default function LoginPage({
       <Card className="w-full max-w-md">
         <CardHeader className="text-center">
           <div className="flex justify-center mb-4">
-            <div className="bg-primary rounded-full p-3">
-              <MessageCircle className="h-8 w-8 text-primary-foreground" />
-            </div>
+            <AppIcon name="mensaje" className="h-16 w-16" />
           </div>
           <CardTitle className="text-2xl font-bold">
             {isRegistering ? "Crea tu cuenta" : "Bienvenido a NexoChat"}

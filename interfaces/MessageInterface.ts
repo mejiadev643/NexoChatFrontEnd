@@ -37,9 +37,26 @@ export interface LinkPreview {
 }
 
 // Referencia mínima del sticker adjunta a un mensaje (spec 014). Sin storage_key.
+// width/height son opcionales (spec 018): null o ausentes equivalen a 4:4.
 export interface MessageSticker {
   id: number;
   image_url: string | null;
+  width?: number | null;
+  height?: number | null;
+}
+
+// Adjunto revelado de un mensaje de una sola vez (spec 017). El token firmado
+// sólo sirve para descargar ese mensaje durante la ventana de visualización.
+export interface ViewOnceAttachment {
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  view_token: string;
+}
+
+export interface ViewOnceMessageResponse {
+  content: string;
+  attachment: ViewOnceAttachment | null;
 }
 
 export interface Message {
@@ -51,6 +68,9 @@ export interface Message {
   is_read?: boolean;
   created_at: string;
   updated_at?: string;
+  edited_at?: string | null;
+  view_once?: boolean;
+  viewed?: boolean;
   user: { id: number; name: string; avatar_url?: string | null };
   reply_to_message_id?: number | null;
   reply_to?: {
@@ -67,12 +87,14 @@ export interface Message {
 }
 
 // `sticker_id` es exclusivo: no se combina con `content` ni con adjuntos.
+// `view_once` sólo aplica a mensajes de texto/imagen (spec 017).
 export type SendMessageResponse =
   | {
     content: string;
     type?: "text";
     reply_to_message_id?: number;
     mentions?: number[];
+    view_once?: boolean;
   }
   | {
     sticker_id: number;

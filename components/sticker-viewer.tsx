@@ -7,7 +7,7 @@ import { Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { stickerErrorMessage } from "@/lib/stickers";
+import { isHorizontalSticker, isVerticalSticker, stickerErrorMessage } from "@/lib/stickers";
 import {
   copySticker,
   createStickerCollection,
@@ -97,6 +97,8 @@ export default function StickerViewer({
     };
   }, []);
 
+  const vertical = isVerticalSticker(sticker);
+  const horizontal = isHorizontalSticker(sticker);
   const serverMeta = useMemo(() => findLibrarySticker(library, sticker.id), [library, sticker.id]);
   const currentMeta = metadata ?? serverMeta;
   const isFavorite = currentMeta?.is_favorite ?? false;
@@ -262,7 +264,13 @@ export default function StickerViewer({
         <img
           src={src}
           alt={`Sticker ampliado de ${authorName}`}
-          className="mx-auto h-64 w-64 max-w-full rounded-lg object-contain"
+          className={
+            vertical
+              ? "mx-auto h-auto w-auto max-h-[80dvh] max-w-full rounded-lg object-contain"
+              : horizontal
+                ? "mx-auto h-auto w-80 max-w-[90vw] max-h-[80dvh] rounded-lg object-contain"
+                : "mx-auto h-64 w-64 max-h-[80dvh] max-w-full rounded-lg object-contain"
+          }
         />
 
         {archived && (

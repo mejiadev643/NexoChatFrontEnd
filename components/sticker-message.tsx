@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { MessageSticker } from "@/interfaces/MessageInterface";
+import { isHorizontalSticker, isVerticalSticker } from "@/lib/stickers";
 import type { StickerLibrary } from "@/services/stickers";
 import { useStickerObjectUrl } from "./sticker-image";
 import StickerViewer from "./sticker-viewer";
@@ -33,6 +34,8 @@ export default function StickerMessage({
 }: StickerMessageProps) {
   const { src, loading, error } = useStickerObjectUrl(sticker.id, sticker.image_url);
   const [viewerOpen, setViewerOpen] = useState(false);
+  const vertical = isVerticalSticker(sticker);
+  const horizontal = isHorizontalSticker(sticker);
 
   if (error) {
     return (
@@ -44,7 +47,12 @@ export default function StickerMessage({
 
   if (loading || !src) {
     return (
-      <p role="status" className="flex h-40 w-40 items-center justify-center rounded-lg bg-muted text-xs text-muted-foreground">
+      <p
+        role="status"
+        className={`flex items-center justify-center rounded-lg bg-muted text-xs text-muted-foreground ${
+          vertical ? "h-64 w-36" : horizontal ? "h-36 w-64" : "h-40 w-40"
+        }`}
+      >
         Cargando sticker…
       </p>
     );
@@ -61,7 +69,13 @@ export default function StickerMessage({
         <img
           src={src}
           alt={`Sticker de ${authorName}`}
-          className="h-40 w-40 max-w-full object-contain"
+          className={
+            vertical
+              ? "h-64 w-auto max-w-full object-contain"
+              : horizontal
+                ? "h-36 w-64 max-w-full object-contain"
+                : "h-40 w-40 max-w-full object-contain"
+          }
         />
       </button>
 

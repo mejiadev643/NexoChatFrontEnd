@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "@/tests/msw";
-import { deleteConversation, fetchChats, fetchGroupProfile, fetchMessagePreviewImage, fetchMessages, pinMessage, searchUsers, sendMessage, unpinMessage, uploadGroupAvatar, uploadMessageAttachment } from "@/services/chats";
+import { deleteConversation, downloadViewOnceAttachment, editMessage, fetchChats, fetchGroupProfile, fetchMessagePreviewImage, fetchMessages, pinMessage, searchUsers, sendMessage, unpinMessage, uploadGroupAvatar, uploadMessageAttachment, viewOnceMessage } from "@/services/chats";
 import { addMessageReaction, removeMessageReaction } from "@/services/chats";
 import { uploadProfileAvatar } from "@/services/profile";
 import api from "@/services/network";
@@ -410,5 +410,159 @@ describe("servicios de chats", () => {
 
     await expect(deleteConversation(25)).resolves.toBeUndefined();
     expect(requests).toEqual([{ method: "DELETE", body: "" }]);
+  });
+
+  it("edita un mensaje con PATCH y mapea edited_at, view_once y viewed", async () => {
+    let body: unknown = null;
+    server.use(http.patch("http://localhost:8000/api/messages/12", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json({
+        id: 12,
+        conversation_id: 25,
+        user_id: 1,
+        content: "Texto corregido",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        updated_at: "2026-01-04T00:01:00Z",
+        edited_at: "2026-01-04T00:01:00Z",
+        view_once: false,
+        viewed: false,
+        user: { id: 1, name: "Cuenta", avatar_url: null, email: "cuenta@example.test" },
+        file_path: "/private/local/path",
+      });
+    }));
+
+    const edited = await editMessage(12, "Texto corregido");
+
+    expect(body).toEqual({ content: "Texto corregido" });
+    expect(edited).toMatchObject({
+      id: 12,
+      content: "Texto corregido",
+      edited_at: "2026-01-04T00:01:00Z",
+      view_once: false,
+      viewed: false,
+    });
+    expect(JSON.stringify(edited)).not.toContain("cuenta@example.test");
+    expect(JSON.stringify(edited)).not.toContain("/private/local/path");
+  });
+
+  it("revela un view-once con POST /view y sólo conserva campos del contrato", async () => {
+    let method = "";
+    server.use(http.post("http://localhost:8000/api/messages/12/view", ({ request }) => {
+      method = request.method;
+      return HttpResponse.json({
+        content: "Contenido secreto",
+        attachment: {
+          name: "foto.png",
+          mime_type: "image/png",
+          size_bytes: 128,
+          view_token: "token-firmado",
+          path: "/private/secret.png",
+        },
+        extra: "no debe llegar",
+      });
+    }));
+
+    const result = await viewOnceMessage(12);
+
+    expect(method).toBe("POST");
+    expect(result).toEqual({
+      content: "Contenido secreto",
+      attachment: {
+        name: "foto.png",
+        mime_type: "image/png",
+        size_bytes: 128,
+        view_token: "token-firmado",
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain("/private/secret.png");
+  });
+
+  it("descarga el adjunto view-once por blob con view_token en params", async () => {
+    const blob = new Blob(["secreta"], { type: "image/png" });
+    const get = vi.spyOn(api, "get").mockResolvedValueOnce({ data: blob } as never);
+
+    await expect(downloadViewOnceAttachment(12, "token-firmado")).resolves.toBe(blob);
+    expect(get).toHaveBeenCalledWith("/api/messages/12/attachment", {
+      responseType: "blob",
+      params: { view_token: "token-firmado" },
+    });
+  });
+
+  it("mapea edited_at/view_once/viewed y no conserva contenido ni adjunto de un view-once", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", () => HttpResponse.json([
+      {
+        id: 95,
+        conversation_id: 25,
+        user_id: 3,
+        content: "Editado",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        edited_at: "2026-01-04T00:02:00Z",
+        view_once: false,
+        viewed: false,
+        user: { id: 3, name: "Miembro", avatar_url: null },
+      },
+      {
+        id: 96,
+        conversation_id: 25,
+        user_id: 3,
+        content: "No debería verse",
+        type: "image",
+        created_at: "2026-01-04T00:03:00Z",
+        view_once: true,
+        viewed: true,
+        user: { id: 3, name: "Miembro", avatar_url: null },
+        attachment: { name: "secreta.png", mime_type: "image/png", size_bytes: 10 },
+      },
+    ])));
+
+    const messages = await fetchMessages(25);
+
+    expect(messages[0]).toMatchObject({
+      content: "Editado",
+      edited_at: "2026-01-04T00:02:00Z",
+      view_once: false,
+      viewed: false,
+    });
+    expect(messages[1]).toMatchObject({
+      content: "",
+      view_once: true,
+      viewed: true,
+      attachment: null,
+    });
+    expect(JSON.stringify(messages[1])).not.toContain("No debería verse");
+    expect(JSON.stringify(messages[1])).not.toContain("secreta.png");
+  });
+
+  it("envía view_once en JSON y en multipart", async () => {
+    const response = {
+      id: 97,
+      conversation_id: 25,
+      user_id: 1,
+      content: "",
+      type: "text",
+      created_at: "2026-01-04T00:00:00Z",
+      view_once: true,
+      viewed: false,
+      user: { id: 1, name: "Cuenta", avatar_url: null },
+    };
+    const post = vi.spyOn(api, "post")
+      .mockResolvedValueOnce({ data: response } as never)
+      .mockResolvedValueOnce({ data: response } as never);
+
+    const sent = await sendMessage(25, { content: "Solo una vez", type: "text", view_once: true });
+    expect(post).toHaveBeenNthCalledWith(1, "/api/conversations/25/messages", {
+      content: "Solo una vez",
+      type: "text",
+      view_once: true,
+    });
+    expect(sent).toMatchObject({ view_once: true, viewed: false, content: "" });
+
+    const image = new File(["img"], "foto.png", { type: "image/png" });
+    await uploadMessageAttachment(25, image, "Mira", undefined, undefined, undefined, true);
+    const uploadCall = post.mock.calls[1] as unknown as [string, FormData];
+    expect(uploadCall[1].get("view_once")).toBe("true");
+    expect(uploadCall[1].get("caption")).toBe("Mira");
   });
 });

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16.67 8.80 99.91 99.91" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="houseBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9BD1C2" />
+      <stop offset="100%" stop-color="#69A394" />
+    </linearGradient>
+    <linearGradient id="roofGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4A8577" />
+      <stop offset="100%" stop-color="#2F6B60" />
+    </linearGradient>
+  </defs>
+  
+  <rect x="36" y="34" width="12" height="22" rx="3" fill="url(#roofGrad)" />
+  
+  <rect x="82" y="42" width="8" height="15" rx="3" fill="#C2A878" />
+  
+  <path d="M32 58L64 34L96 58V94C96 97.3 93.3 100 90 100H74V74C74 69.6 70.4 66 66 66H62C57.6 66 54 69.6 54 74V100H38C34.7 100 32 97.3 32 94V58Z" fill="url(#houseBody)" />
+  
+  <path d="M24 62L64 31L104 62" stroke="url(#roofGrad)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" />
+  
+  <path d="M54 100V74C54 69.6 57.6 66 62 66H66C70.4 66 74 69.6 74 74V100" stroke="#E6ECE8" stroke-width="2.5" />
+  
+  <circle cx="69" cy="84" r="2.5" fill="#C2A878" />
+  
+  <path d="M84 34C91 34 96 39 96 46" stroke="#7FB8A8" stroke-width="3.5" stroke-linecap="round" />
+  <path d="M84 26C95.5 26 104 34.5 104 46" stroke="#7FB8A8" stroke-width="3.5" stroke-linecap="round" />
+  <path d="M84 18C100 18 112 30 112 46" stroke="#7FB8A8" stroke-width="3.5" stroke-linecap="round" />
+</svg>

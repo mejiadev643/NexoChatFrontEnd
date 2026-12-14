@@ -261,11 +261,12 @@ export default function AudioRecorder({ disabled = false, onSend }: AudioRecorde
         type="button"
         variant="ghost"
         size="icon"
+        className="h-8 w-8 rounded-full"
         aria-label="Grabar nota de voz"
         disabled={disabled}
         onClick={() => void startRecording()}
       >
-        <Mic className="h-5 w-5" aria-hidden="true" />
+        <Mic className="h-4 w-4" aria-hidden="true" />
       </Button>
     );
   }

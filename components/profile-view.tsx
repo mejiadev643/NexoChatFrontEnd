@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Camera, LogOut, Save, X } from "lucide-react";
+import AppIcon from "@/components/app-icon";
 import ProtectedAvatar from "./protected-avatar";
 import { ThemeToggle } from "./theme-toggle";
 import { Button } from "@/components/ui/button";
@@ -153,7 +154,7 @@ export default function ProfileView({ onBack, onLogout }: ProfileViewProps) {
         <header className="mb-8 flex items-center justify-between border-b pb-4">
           <div className="flex items-center gap-3">
             <Button variant="ghost" size="icon" onClick={onBack} aria-label="Volver a los chats"><ArrowLeft className="h-5 w-5" /></Button>
-            <div><p className="text-sm text-muted-foreground">Cuenta personal</p><h1 className="text-xl font-semibold">Tu perfil</h1></div>
+            <div className="flex items-center gap-2.5"><AppIcon name="ajustes" className="h-8 w-8" /><div><p className="text-sm text-muted-foreground">Cuenta personal</p><h1 className="text-xl font-semibold">Tu perfil</h1></div></div>
           </div>
           <div className="flex items-center gap-1">
             <ThemeToggle />
