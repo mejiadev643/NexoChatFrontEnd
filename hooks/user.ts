@@ -1,30 +1,7 @@
-import { create } from 'zustand'
+import { useStore } from "./store";
+import type { User } from "@/interfaces/MessageInterface";
 
-import {User} from "@/interfaces/MessageInterface";
+// Compatibilidad con imports antiguos: el usuario ya no se persiste en localStorage.
+export const useUserStore = useStore;
 
-type Store = {
-  user: User | null
-  setUser: (user: User | null) => void
-}
-
-
-const useUserStore = create<Store>((set) => ({
-  user: null,
-  setUser: (user) =>{ 
-    localStorage.setItem('user', JSON.stringify(user));
-    set({ user });
-  },
-}))
-
-const getUser = (): User | null => {
-  if (typeof window !== 'undefined') {
-    const userData = localStorage.getItem('user')
-    return userData ? JSON.parse(userData) : null
-  }
-  return null
-}
-
-export{
-    useUserStore,
-    getUser
-}
+export const getUser = (): User | null => useStore.getState().user;

@@ -5,7 +5,7 @@ export const userToChat = (user: any, authUserId: number): Chat => {
     id: user.id,
     name: user.name,
     is_group: false,
-    avatar: user.avatar,
+    avatar_url: user.avatar_url,
     created_by: authUserId,
     created_at: new Date().toISOString() || '',
     updated_at: new Date().toISOString() || '',

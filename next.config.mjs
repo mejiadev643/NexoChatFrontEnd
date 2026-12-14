@@ -1,5 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Necesario para la imagen de producción del Dockerfile.
+  output: 'standalone',
   eslint: {
     ignoreDuringBuilds: true,
   },

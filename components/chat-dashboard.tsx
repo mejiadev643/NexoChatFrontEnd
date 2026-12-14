@@ -1,592 +1,2153 @@
-"use client"
+"use client";
 
-import type React from "react"
-import { useEffect, useState, useRef, useCallback } from "react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { Badge } from "@/components/ui/badge"
-import { ScrollArea } from "@/components/ui/scroll-area"
-import { MessageCircle, Users, Send, Search, MoreVertical, Phone, Video, User } from "lucide-react"
-import ProfileView from "./profile-view"
-import { createChat, fetchChats, fetchMessages, searchUsers, sendMessage } from "@/services/chats"
-import { Chat } from "@/interfaces/ChatInterface"
-import { Message, SendMessageResponse } from "@/interfaces/MessageInterface"
-import { useStore } from "@/hooks/store"
-import { useEcho } from "@/hooks/useEcho"
-import { userToChat } from "@/objects/FormatChat"
+import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowLeft, Check, CircleUserRound, Download, FilePlus2, ImagePlus, MessageCircle, Pin, PinOff, Search, Send, Trash2, Users, Volume2, VolumeX, X } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { useEcho } from "@/hooks/useEcho";
+import { useStore } from "@/hooks/store";
+import type { Chat, ChatParticipant, GroupProfile, UserSearchResult } from "@/interfaces/ChatInterface";
+import type { Message, MessageMention, MessageReaction, ReactionEmoji, SendMessageResponse } from "@/interfaces/MessageInterface";
+import { applyReactionEvent, toggleReactionOptimistically } from "@/lib/reactions";
+import { ATTACHMENT_ACCEPT, validateAttachment, withDerivedAttachmentName } from "@/lib/uploads";
+import {
+  acceptOwnershipTransfer,
+  addMessageReaction,
+  createChat,
+  declineOwnershipTransfer,
+  deleteConversation,
+  downloadMessageAttachment,
+  fetchChats,
+  fetchGroupProfile,
+  fetchMessages,
+  markMessagesAsRead,
+  pinMessage,
+  removeMessageReaction,
+  safeMessage,
+  searchUsers,
+  sendMessage,
+  unpinMessage,
+  uploadMessageAttachment,
+} from "@/services/chats";
+import AudioAttachment from "./audio-attachment";
+import MediaAttachment from "./media-attachment";
+import AudioRecorder from "./audio-recorder";
+import GroupProfilePanel from "./group-profile-panel";
+import { MessageReactionChips, ReactionPicker } from "./message-reactions";
+import ProfileView from "./profile-view";
+import { ThemeToggle } from "./theme-toggle";
+import ProtectedAvatar from "./protected-avatar";
+import {
+  isNotificationSoundEnabled,
+  playNotificationSound,
+  setNotificationSoundEnabled,
+  unlockAudio,
+} from "@/lib/notification-sound";
 
-interface ChatDashboardProps {
-  onLogout: () => void
+interface ChatDashboardProps { onLogout: () => void }
+type View = "chat" | "profile";
+interface TransferOffer {
+  conversationId: number;
+  groupName: string | null;
+  requestedBy: { id: number; name: string; avatar_url?: string | null };
+}
+const EMOJIS = ["😀", "😄", "😂", "🙂", "😉", "😍", "🤔", "😅", "😭", "❤️", "👍", "👎", "🙏", "🙌", "🎉", "👋"];
+// Altura máxima del composer; a partir de aquí se hace scroll interno.
+const COMPOSER_MAX_HEIGHT = 160;
+// El backend limita el historial a 50 mensajes por página.
+const MESSAGES_PAGE_SIZE = 50;
+// Distancia al inicio (px) que dispara la carga automática de anteriores.
+const HISTORY_SCROLL_THRESHOLD = 120;
+
+export function mergeGroupProfile(chat: Chat, profile: GroupProfile): Chat {
+  return { ...chat, ...profile };
+}
+
+function presenceText(isOnline?: boolean | null): string {
+  if (isOnline === true) return "En línea";
+  if (isOnline === false) return "Desconectado";
+  return "";
+}
+
+// El canal de presencia entrega `{id, name}`; sólo se usa el id como fuente de
+// verdad para no confiar en datos de presentación ajenos.
+function presenceUserId(member: unknown): number | null {
+  if (!member || typeof member !== "object") return null;
+  const candidate = (member as { id?: unknown; user_id?: unknown }).id
+    ?? (member as { user_id?: unknown }).user_id;
+  const id = Number(candidate);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function presenceUserIds(members: unknown): number[] {
+  if (!Array.isArray(members)) return [];
+  const ids = new Set<number>();
+  for (const member of members) {
+    const id = presenceUserId(member);
+    if (id !== null) ids.add(id);
+  }
+  return [...ids];
+}
+
+// Permisos de fijado según la spec 008: en grupos sólo creador/admin; en
+// directos cualquier miembro. Un grupo archivado es de sólo lectura.
+function canPinMessages(chat: Chat | null, userId?: number): boolean {
+  if (!chat || !userId || chat.archived_at) return false;
+  if (!chat.is_group) return true;
+  if (chat.created_by === userId) return true;
+  const membership = chat.participants.find((person) => person.id === userId);
+  return membership?.role === "creator" || membership?.role === "admin";
+}
+
+function errorMessage(error: unknown): string {
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  if (status === 401) return "Tu sesión terminó. Vuelve a iniciar sesión.";
+  if (status === 403) return "No tienes permiso para consultar esta conversación.";
+  if (status === 422) return "La solicitud no es válida. Revisa los datos e inténtalo de nuevo.";
+  return "No se pudo completar la solicitud. Comprueba la conexión e inténtalo de nuevo.";
+}
+
+// Mensaje propio del borrado (spec 009): distinto de «Salir del grupo» y sin
+// sugerir que afecte a los demás participantes.
+function deleteErrorMessage(error: unknown): string {
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  if (status === 401) return "Tu sesión terminó. Vuelve a iniciar sesión.";
+  if (status === 403) return "No tienes permiso para eliminar esta conversación.";
+  if (status === 404) return "Esta conversación ya no está disponible.";
+  return "No se pudo eliminar la conversación. Comprueba la conexión e inténtalo de nuevo.";
+}
+
+function offerFromProfile(profile: GroupProfile, userId: number): TransferOffer | null {
+  const pending = profile.pending_transfer;
+  if (!pending || pending.target_id !== userId) return null;
+  const requester = profile.participants.find((person) => person.id === pending.requested_by_id);
+  return {
+    conversationId: profile.id,
+    groupName: profile.name,
+    requestedBy: {
+      id: pending.requested_by_id,
+      name: requester?.name ?? "Creador",
+      avatar_url: requester?.avatar_url ?? null,
+    },
+  };
+}
+
+function pendingTransferInvolvesUser(profile: GroupProfile, userId: number): boolean {
+  const pending = profile.pending_transfer;
+  return Boolean(pending && (pending.requested_by_id === userId || pending.target_id === userId));
+}
+
+function uniqueMessages(messages: Message[]): Message[] {
+  const byId = new Map<number, Message>();
+  messages.forEach((message) => byId.set(message.id, safeMessage(message)));
+  return [...byId.values()].sort((first, second) => first.id - second.id);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+interface MentionTrigger {
+  start: number;
+  end: number;
+  query: string;
+}
+
+// Medición de scroll ligada a una carga concreta de mensajes anteriores. Así
+// un mensaje entrante o una reacción no consumen la compensación del prepend.
+interface PreservedScroll {
+  chatId: number;
+  requestId: number;
+  beforeId: number;
+  height: number;
+  top: number;
+}
+
+// Devuelve la mención que se está escribiendo justo antes del cursor. Exige
+// inicio de texto o un carácter que no forme palabra para no activarse dentro
+// de algo como `correo@dominio`.
+function mentionTriggerAt(text: string, cursor: number): MentionTrigger | null {
+  const safeCursor = Math.max(0, Math.min(cursor, text.length));
+  const beforeCursor = text.slice(0, safeCursor);
+  const match = /(?:^|[^\wÀ-ÖØ-öø-ÿ])@([^\s@]*)$/.exec(beforeCursor);
+  if (!match) return null;
+  const query = match[1];
+  return { start: safeCursor - query.length - 1, end: safeCursor, query };
+}
+
+// Caracteres que forman palabra para las fronteras de mención. Se reutilizan
+// tanto al filtrar IDs antes de enviar como al resaltar el texto guardado.
+const MENTION_WORD_CHARS = "0-9A-Za-z_À-ÖØ-öø-ÿ";
+// Una mención válida empieza al inicio o tras un separador (nunca dentro de
+// `correo@Ana`) y termina en frontera de palabra (nunca `@Ana` dentro de
+// `@Anabel`). El separador se conserva al renderizar.
+function mentionPatternSource(name: string): string {
+  return `(^|[^${MENTION_WORD_CHARS}@])(@${escapeRegExp(name)})(?![${MENTION_WORD_CHARS}])`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textContainsMention(text: string, name: string): boolean {
+  return new RegExp(mentionPatternSource(name)).test(text);
+}
+
+// Sólo se envían menciones cuyo texto siga presente como mención completa: si
+// se borró el `@Nombre` o pasó a formar parte de otra palabra (`@Anabel`), esa
+// persona ya no debe recibir el aviso.
+function mentionIdsStillPresent(text: string, mentions: MessageMention[]): number[] {
+  return mentions
+    .filter((mention) => textContainsMention(text, mention.name))
+    .map((mention) => mention.id);
+}
+
+// Resalta únicamente las menciones guardadas usando nodos de texto. Nunca se
+// interpreta HTML del usuario. Se recorre con `matchAll` para preservar el
+// separador anterior a la mención dentro del texto renderizado.
+function renderMessageContent(content: string, mentions: MessageMention[] | undefined, own: boolean): ReactNode {
+  const names = [...new Set((mentions ?? []).map((mention) => mention.name).filter(Boolean))]
+    .sort((first, second) => second.length - first.length);
+  if (names.length === 0) return content;
+
+  const pattern = new RegExp(
+    `(^|[^${MENTION_WORD_CHARS}@])(@(?:${names.map(escapeRegExp).join("|")}))(?![${MENTION_WORD_CHARS}])`,
+    "g",
+  );
+  const mentionTexts = new Set(names.map((name) => `@${name}`));
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  for (const match of content.matchAll(pattern)) {
+    const mention = match[2];
+    if (!mentionTexts.has(mention)) continue;
+    const index = match.index ?? 0;
+    const delimiter = match[1] ?? "";
+    if (index > lastIndex) nodes.push(content.slice(lastIndex, index));
+    if (delimiter) nodes.push(delimiter);
+    nodes.push(
+      <mark
+        key={`mention-${index}`}
+        className={own
+          ? "rounded bg-black/20 px-0.5 font-semibold text-primary-foreground"
+          : "rounded bg-primary/10 px-0.5 font-semibold text-primary dark:bg-primary/20 dark:text-foreground"}
+      >
+        {mention}
+      </mark>,
+    );
+    lastIndex = index + delimiter.length + mention.length;
+  }
+  if (nodes.length === 0) return content;
+  if (lastIndex < content.length) nodes.push(content.slice(lastIndex));
+  return nodes;
 }
 
 export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
-  const [selectedChat, setSelectedChat] = useState<Chat | null>(null)
-  const [newMessage, setNewMessage] = useState("")
-  const [messages, setMessages] = useState<Message[]>([])
-  const [currentView, setCurrentView] = useState<"chat" | "profile">("chat")
-  const [chats, setChats] = useState<Chat[]>([])
-  const [isConnected, setIsConnected] = useState(false)
-  const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const { user } = useStore();
+  const userId = user?.id;
+  const echo = useEcho();
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [selectedChat, setSelectedChat] = useState<Chat | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [view, setView] = useState<View>("chat");
+  const [loadingChats, setLoadingChats] = useState(true);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [chatsError, setChatsError] = useState<string | null>(null);
+  const [messageError, setMessageError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [connected, setConnected] = useState(false);
+  // Presencia global por WebSocket. Hasta el primer `here` se usa el valor REST
+  // de cada persona como respaldo; después el conjunto del canal manda.
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<number>>(() => new Set());
+  const [presenceReady, setPresenceReady] = useState(false);
+  const [search, setSearch] = useState("");
+  const [searchResults, setSearchResults] = useState<UserSearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupQuery, setGroupQuery] = useState("");
+  const [groupResults, setGroupResults] = useState<UserSearchResult[]>([]);
+  const [groupSelection, setGroupSelection] = useState<number[]>([]);
+  const [groupCreating, setGroupCreating] = useState(false);
+  const [groupCreateError, setGroupCreateError] = useState<string | null>(null);
+  const [groupPanelOpen, setGroupPanelOpen] = useState(false);
+  const [composer, setComposer] = useState("");
+  const [sending, setSending] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [selectedMentions, setSelectedMentions] = useState<MessageMention[]>([]);
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+  const [atBottom, setAtBottom] = useState(true);
+  // Paginación del historial: si quedan anteriores y si hay una carga en curso.
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  // Object URL de la vista previa local del adjunto seleccionado.
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [downloadingError, setDownloadingError] = useState<string | null>(null);
+  const [reactionBusyIds, setReactionBusyIds] = useState<Set<number>>(() => new Set());
+  const [reactionError, setReactionError] = useState<string | null>(null);
+  // Overlay del picker de reacciones: bloquea el cierre del chat con Escape.
+  const [reactionPickerOpen, setReactionPickerOpen] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [transferOffer, setTransferOffer] = useState<TransferOffer | null>(null);
+  const [pendingTransferConversationIds, setPendingTransferConversationIds] = useState<number[]>([]);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferVersion, setTransferVersion] = useState(0);
+  const [transferNotice, setTransferNotice] = useState<string | null>(null);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const pendingComposerCaretRef = useRef<number | null>(null);
+  // Evita pedir historial de forma concurrente o repetida tras agotarlo.
+  const hasMoreHistoryRef = useRef(true);
+  const loadingEarlierRef = useRef(false);
+  // Cada carga completa o refresco invalida las respuestas anteriores.
+  const loadSequenceRef = useRef(0);
+  // Cada carga de anteriores tiene su propio id para no limpiar flags ajenos.
+  const earlierRequestSequenceRef = useRef(0);
+  // Altura, scroll y petición que originó la inserción superior.
+  const preserveScrollRef = useRef<PreservedScroll | null>(null);
+  const messagesRef = useRef<Message[]>([]);
+  const loadEarlierRef = useRef<(() => void) | null>(null);
+  const previousChatIdRef = useRef<number | null>(null);
 
-  const { user } = useStore()
-  const userId = user?.id
-  const echo = useEcho()
+  const selectedChatRef = useRef(selectedChat);
+  const textAreaRef = useRef<HTMLTextAreaElement>(null);
+  const groupNameInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const emojiPanelRef = useRef<HTMLDivElement>(null);
+  const mentionContainerRef = useRef<HTMLDivElement>(null);
+  const searchRequestRef = useRef(0);
+  const chatsRequestSequenceRef = useRef(0);
+  const initialHydratedUserIdRef = useRef<number | null>(null);
+  const initialHydrationInProgressRef = useRef(false);
+  const transferEventSequenceRef = useRef(0);
+  const unreadVersionsRef = useRef(new Map<number, number>());
+  const unreadCountsRef = useRef(new Map<number, number>());
+  const readRequestSequencesRef = useRef(new Map<number, number>());
+  const reactionBusyRef = useRef(new Set<number>());
+  const isActive = useCallback(() => document.visibilityState === "visible" && document.hasFocus(), []);
+  selectedChatRef.current = selectedChat;
+  messagesRef.current = messages;
 
-  const truncateText = useCallback((text: string, maxLength: number) => {
-    if (text.length <= maxLength) return text
-    return text.substring(0, maxLength) + '...'
-  }, [])
+  // Presencia ajena: el Set del canal `online` es la fuente de verdad una vez
+  // llega `here`; antes se conserva el `is_online` que devolvió la API.
+  const isPersonOnline = useCallback((person?: { id: number; is_online?: boolean | null } | null): boolean | null => {
+    if (!person) return null;
+    if (presenceReady) return onlineUserIds.has(person.id);
+    return person.is_online ?? null;
+  }, [onlineUserIds, presenceReady]);
 
-  // Función para manejar nuevos mensajes
-  const handleNewMessage = useCallback((e: any) => {
-    console.log("💬 Nueva conversacion recibida:", e.message)
-    let conversationId = parseInt(e.message.conversation_id)
+  useEffect(() => {
+    setPresenceReady(false);
+    setOnlineUserIds(new Set());
+    if (!echo || !userId || typeof echo.join !== "function") return;
 
-    if (selectedChat && conversationId === selectedChat.id) {
-      setMessages(prev => {
-        const messageExists = prev.some(msg => msg.id === e.message.id)
-        if (messageExists) {
-          console.log("⚠️ Mensaje duplicado, ignorando:", e.message.id)
-          return prev
-        }
-        console.log("✅ Agregando nuevo mensaje:", e.message.id)
-        return [...prev, e.message]
-      })
+    let channel: any;
+    try {
+      channel = echo.join("online");
+    } catch {
+      return;
     }
+    if (!channel) return;
 
-    // Actualizar el último mensaje en la lista de chats
-    setChats(prevChats =>
-      prevChats.map(chat =>
-        chat.id === conversationId
-          ? {
-            ...chat, unread_count: 0, latest_message: {
-              ...e.message,
-              content: truncateText(e.message.content, 30) // Truncar a 30 caracteres
-            }
-          }
-          : chat
-      )
-    )
-  }, [selectedChat]) // ✅ selectedChat como dependencia
+    const addMember = (member: unknown) => {
+      const id = presenceUserId(member);
+      if (id === null) return;
+      setOnlineUserIds((previous) => {
+        if (previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.add(id);
+        return next;
+      });
+    };
+    const removeMember = (member: unknown) => {
+      const id = presenceUserId(member);
+      if (id === null) return;
+      setOnlineUserIds((previous) => {
+        if (!previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    };
 
-  // Función para manejar notificaciones privadas
-  const handlePrivateNotification = useCallback((e: any) => {
-    console.log("🔔 Notificación privada recibida:", e)
-    let conversationId = parseInt(e.conversation_id)
-    setChats(prevChats =>
-      prevChats.map(chat =>
-        chat.id === conversationId
-          ? {
-            ...chat, unread_count: e.unread_count, latest_message: {
-              ...e.message,
-              content: truncateText(e.message.content, 30) // Truncar a 30 caracteres
-            }
-          }
-          : chat
-      )
-    )
+    channel.here?.((members: unknown) => {
+      setOnlineUserIds(new Set(presenceUserIds(members)));
+      setPresenceReady(true);
+    });
+    channel.joining?.((member: unknown) => addMember(member));
+    channel.leaving?.((member: unknown) => removeMember(member));
 
-    if (selectedChat && conversationId === selectedChat.id) {
-      //actualizar a leido en el area de mensajes
-      setChats(prevChats =>
-        prevChats.map(chat =>
-          chat.id === conversationId
-            ? { ...chat, unread_count: 0 }
-            : chat
-        )
-      )
-      setMessages(prev => {
-        const messageExists = prev.some(msg => msg.id === e.message.id)
-        if (messageExists) {
-          console.log("⚠️ Mensaje duplicado en notificación, ignorando:", e.message.id)
-          return prev
-        }
-        console.log("✅ Agregando mensaje desde notificación:", e.message.id)
-        return [...prev, e.message]
-      })
+    return () => {
+      // Se desmontan los listeners lógicos y también los eventos internos de
+      // Pusher antes de abandonar el canal para no dejar referencias.
+      channel.stopListening?.(".here");
+      channel.stopListening?.(".joining");
+      channel.stopListening?.(".leaving");
+      channel.stopListening?.("pusher:subscription_succeeded");
+      channel.stopListening?.("pusher:member_added");
+      channel.stopListening?.("pusher:member_removed");
+      echo.leave("online");
+    };
+  }, [echo, userId]);
+
+  // El textarea crece sólo lo necesario hasta COMPOSER_MAX_HEIGHT y luego
+  // muestra scroll interno, para no ocupar media pantalla en móvil.
+  const adjustComposerHeight = useCallback(() => {
+    const input = textAreaRef.current;
+    if (!input) return;
+    input.style.height = "auto";
+    if (!input.scrollHeight) return;
+    const nextHeight = Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT);
+    input.style.height = `${nextHeight}px`;
+    input.style.overflowY = input.scrollHeight > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
+  }, []);
+
+  useEffect(() => {
+    adjustComposerHeight();
+  }, [composer, selectedChat?.id, adjustComposerHeight]);
+
+  // Restaura el cursor justo después de cada cambio del composer (emojis,
+  // menciones, Alt+Enter) sin carreras con la escritura del usuario.
+  useLayoutEffect(() => {
+    const caret = pendingComposerCaretRef.current;
+    if (caret === null) return;
+    pendingComposerCaretRef.current = null;
+    const input = textAreaRef.current;
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(caret, caret);
+  }, [composer]);
+
+  // Vista previa local del adjunto. Imagen y vídeo usan un object URL que se
+  // revoca al quitar/enviar el archivo, cambiar de conversación o desmontar.
+  useEffect(() => {
+    if (!selectedFile) {
+      setPreviewUrl(null);
+      return;
     }
-  }, [selectedChat]) // ✅ selectedChat como dependencia
+    const previewable = selectedFile.type.startsWith("image/") || selectedFile.type.startsWith("video/");
+    if (!previewable) {
+      setPreviewUrl(null);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(selectedFile);
+    setPreviewUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [selectedFile]);
 
-  // Cargar datos iniciales
-  const handleFetchChats= useCallback(()=>{
-   const fetchData = async () => {
+  const clearSelectedFile = useCallback(() => {
+    setSelectedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, []);
+
+  // Al cambiar de conversación se descarta el adjunto pendiente para no
+  // enviarlo al chat equivocado (la vista previa revoca su URL al limpiarse).
+  useEffect(() => {
+    const chatId = selectedChat?.id ?? null;
+    if (previousChatIdRef.current === chatId) return;
+    previousChatIdRef.current = chatId;
+    setSelectedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [selectedChat?.id]);
+
+  // Preferencia de sonido tras montar (evita desajuste de hidratación) y
+  // desbloqueo del audio en el primer gesto del usuario.
+  useEffect(() => {
+    setSoundEnabled(isNotificationSoundEnabled());
+  }, []);
+
+  useEffect(() => {
+    const unlock = () => unlockAudio();
+    window.addEventListener("pointerdown", unlock, { once: true });
+    window.addEventListener("keydown", unlock, { once: true });
+    window.addEventListener("touchstart", unlock, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+      window.removeEventListener("touchstart", unlock);
+    };
+  }, []);
+
+  const toggleSound = () => {
+    setSoundEnabled((previous) => {
+      const next = !previous;
+      setNotificationSoundEnabled(next);
+      // Al activarlo se reproduce el tono para comprobar el volumen.
+      if (next) {
+        unlockAudio();
+        playNotificationSound();
+      }
+      return next;
+    });
+  };
+
+  // Scroll de mensajes: se sigue el final sólo si la persona ya estaba abajo
+  // (o envió el mensaje). Así se puede leer historial sin saltos por mensajes
+  // entrantes.
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
+  // Límite visual del selector de reacciones: no debe invadir la barra lateral.
+  const messagesSectionRef = useRef<HTMLElement>(null);
+  const autoScrollRef = useRef(true);
+  const lastMessageIdRef = useRef<number | null>(null);
+
+  const getMessagesViewport = useCallback(() => (
+    messagesScrollRef.current?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null
+  ), []);
+
+  const scrollMessagesToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const viewport = getMessagesViewport();
+    if (!viewport) return;
+    // jsdom no implementa Element.scrollTo; en navegador se usa para animar.
+    if (typeof viewport.scrollTo === "function") {
+      viewport.scrollTo({ top: viewport.scrollHeight, behavior });
+    } else {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+    autoScrollRef.current = true;
+    setAtBottom(true);
+  }, [getMessagesViewport]);
+
+  // Carga una página anterior usando el mensaje más antiguo visible como
+  // `before_id`. Los refs bloquean cargas concurrentes y el estado `hasMore`
+  // evita repetir la última página cuando el backend ya no devuelve nada.
+  const loadEarlierMessages = useCallback(async () => {
+    const chat = selectedChatRef.current;
+    if (!chat || loadingEarlierRef.current || !hasMoreHistoryRef.current) return;
+    const currentMessages = messagesRef.current;
+    if (!currentMessages.length) return;
+
+    const oldestId = currentMessages[0].id;
+    const requestId = ++earlierRequestSequenceRef.current;
+    const viewport = getMessagesViewport();
+    // Se mide antes de insertar y se liga a esta petición y conversación: sólo
+    // esa inserción consumirá la compensación de scroll.
+    preserveScrollRef.current = viewport
+      ? {
+        chatId: chat.id,
+        requestId,
+        beforeId: oldestId,
+        height: viewport.scrollHeight,
+        top: viewport.scrollTop,
+      }
+      : null;
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    setHistoryError(null);
+    try {
+      const earlier = await fetchMessages(chat.id, {
+        beforeId: oldestId,
+        limit: MESSAGES_PAGE_SIZE,
+      });
+      // Si se cambió de chat o hay otra carga más nueva, se descarta por completo.
+      if (
+        selectedChatRef.current?.id !== chat.id
+        || earlierRequestSequenceRef.current !== requestId
+      ) return;
+      // Menos de una página completa indica que ya no quedan anteriores.
+      const more = earlier.length >= MESSAGES_PAGE_SIZE;
+      hasMoreHistoryRef.current = more;
+      setHasMoreHistory(more);
+      if (earlier.length > 0) {
+        setMessages((previous) => uniqueMessages([...earlier, ...previous]));
+      } else {
+        preserveScrollRef.current = null;
+      }
+    } catch (requestError) {
+      if (
+        selectedChatRef.current?.id !== chat.id
+        || earlierRequestSequenceRef.current !== requestId
+      ) return;
+      if (preserveScrollRef.current?.requestId === requestId) preserveScrollRef.current = null;
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) {
+        setSessionExpired(true);
+      }
+      if (status === 404) {
+        // Un 404 en la página anterior equivale a fin de historial: no se deja
+        // el botón reintentando una petición que ya no puede funcionar.
+        hasMoreHistoryRef.current = false;
+        setHasMoreHistory(false);
+        setHistoryError(null);
+      } else {
+        setHistoryError(errorMessage(requestError));
+      }
+    } finally {
+      // Sólo la petición vigente del chat actual puede liberar sus flags. Evita
+      // que una respuesta antigua reactive o bloquee la carga del chat nuevo.
+      if (
+        selectedChatRef.current?.id === chat.id
+        && earlierRequestSequenceRef.current === requestId
+      ) {
+        loadingEarlierRef.current = false;
+        setLoadingEarlier(false);
+      }
+    }
+  }, [getMessagesViewport]);
+  loadEarlierRef.current = loadEarlierMessages;
+
+  // Después de insertar mensajes arriba, se compensa el incremento de altura
+  // para que el mensaje que se estaba leyendo no salte de posición.
+  useLayoutEffect(() => {
+    const pending = preserveScrollRef.current;
+    if (!pending) return;
+    if (
+      selectedChatRef.current?.id !== pending.chatId
+      || earlierRequestSequenceRef.current !== pending.requestId
+    ) {
+      preserveScrollRef.current = null;
+      return;
+    }
+    // Un mensaje entrante o una reacción también cambian `messages`, pero no
+    // insertan nada antes de `beforeId`; en esos casos la medición se conserva
+    // hasta que llegue realmente la página anterior.
+    const firstId = messages[0]?.id;
+    if (firstId === undefined || firstId >= pending.beforeId) return;
+    preserveScrollRef.current = null;
+    const viewport = getMessagesViewport();
+    if (!viewport) return;
+    const growth = viewport.scrollHeight - pending.height;
+    if (growth !== 0) viewport.scrollTop = pending.top + growth;
+  }, [messages, getMessagesViewport]);
+
+  useEffect(() => {
+    const viewport = getMessagesViewport();
+    if (!viewport) return;
+    const updateAutoScroll = () => {
+      const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      const nextAtBottom = distance <= 80;
+      autoScrollRef.current = nextAtBottom;
+      setAtBottom(nextAtBottom);
+    };
+    // Sólo en un scroll real: al montar no se pide historial automáticamente.
+    const handleScroll = () => {
+      updateAutoScroll();
+      if (viewport.scrollTop <= HISTORY_SCROLL_THRESHOLD) loadEarlierRef.current?.();
+    };
+    updateAutoScroll();
+    viewport.addEventListener("scroll", handleScroll, { passive: true });
+    return () => viewport.removeEventListener("scroll", handleScroll);
+  }, [getMessagesViewport, selectedChat?.id, loadingMessages]);
+
+  // Al cambiar de conversación se descartan menciones pendientes de otra
+  // conversación y se restablece el estado del botón de scroll.
+  useEffect(() => {
+    setMentionTrigger(null);
+    setSelectedMentions([]);
+    setAtBottom(true);
+  }, [selectedChat?.id]);
+
+  // El autocompletado se cierra al pulsar fuera del composer y la lista.
+  useEffect(() => {
+    if (!mentionTrigger) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && mentionContainerRef.current?.contains(event.target)) return;
+      setMentionTrigger(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [mentionTrigger]);
+
+  useEffect(() => {
+    const lastMessage = messages[messages.length - 1];
+    if (!messages.length) {
+      lastMessageIdRef.current = null;
+      return;
+    }
+    const previousLastId = lastMessageIdRef.current;
+    lastMessageIdRef.current = lastMessage.id;
+    const ownMessage = lastMessage.user_id === userId;
+    // Carga inicial: mostrar el final sin animación.
+    if (previousLastId === null) {
+      scrollMessagesToBottom("auto");
+      return;
+    }
+    if (lastMessage.id === previousLastId) return;
+    if (ownMessage || autoScrollRef.current) scrollMessagesToBottom();
+  }, [messages, userId, scrollMessagesToBottom]);
+
+  const loadChats = useCallback(async (): Promise<Chat[] | null> => {
+    const requestSequence = ++chatsRequestSequenceRef.current;
+    setLoadingChats(true);
+    setChatsError(null);
+    const unreadVersionsAtRequest = new Map(unreadVersionsRef.current);
+    try {
+      const list = await fetchChats();
+      if (chatsRequestSequenceRef.current !== requestSequence) return null;
+      const reconciledList = list.map((chat) => {
+        const requestVersion = unreadVersionsAtRequest.get(chat.id) ?? 0;
+        const currentVersion = unreadVersionsRef.current.get(chat.id) ?? 0;
+        if (currentVersion !== requestVersion) {
+          return {
+            ...chat,
+            unread_count: unreadCountsRef.current.get(chat.id) ?? chat.unread_count,
+          };
+        }
+        unreadCountsRef.current.set(chat.id, chat.unread_count);
+        return chat;
+      });
+      setChats(reconciledList);
+      setSessionExpired(false);
+      const currentSelectedChat = selectedChatRef.current;
+      if (currentSelectedChat) {
+        const updated = reconciledList.find((chat) => chat.id === currentSelectedChat.id);
+        if (updated) setSelectedChat(updated);
+      }
+      return reconciledList;
+    } catch (requestError) {
+      if (chatsRequestSequenceRef.current !== requestSequence) return null;
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setChatsError(errorMessage(requestError));
+      return null;
+    } finally {
+      if (chatsRequestSequenceRef.current === requestSequence) setLoadingChats(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const query = search.trim();
+    const requestId = ++searchRequestRef.current;
+    setSearchError(null);
+    if (!query) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
       try {
-        const chatsData: Chat[] = await fetchChats()
-        setChats(chatsData)
-
-        if (chatsData.length > 0) {
-          setSelectedChat(chatsData[0])
-          const messagesData: Message[] = await fetchMessages(chatsData[0].id)
-          setMessages(messagesData)
+        const results = await searchUsers(query);
+        if (searchRequestRef.current === requestId) setSearchResults(results.slice(0, 10));
+      } catch (requestError) {
+        if (searchRequestRef.current === requestId) {
+          if ((requestError as { response?: { status?: number } }).response?.status === 401) setSessionExpired(true);
+          setSearchError(errorMessage(requestError));
         }
-      } catch (error) {
-        console.error("Error fetching data:", error)
+      } finally {
+        if (searchRequestRef.current === requestId) setSearching(false);
       }
-    }
-
-    fetchData()
-  },[])
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
-    handleFetchChats()
-  }, [])
-
-  // #region WebSokets
-  // Configurar WebSockets cuando echo esté listo
-  useEffect(() => {
-    if (!echo || !userId) {
-      console.log("⏳ Esperando inicialización de Echo...")
-      return
-    }
-
-    console.log("🔌 Configurando WebSockets para", chats.length, "chats...")
-
-    try {
-      // Configurar eventos de conexión globales
-      const connection = echo.connector.pusher.connection
-
-      const onConnected = () => {
-        console.log("✅ Conectado a WebSockets")
-        setIsConnected(true)
-      }
-
-      const onDisconnected = () => {
-        console.log("❌ Desconectado de WebSockets")
-        setIsConnected(false)
-      }
-
-      const onError = (error: any) => {
-        console.error("❌ Error de conexión WebSockets:", error)
-        setIsConnected(false)
-      }
-
-      connection.bind('connected', onConnected)
-      connection.bind('disconnected', onDisconnected)
-      connection.bind('error', onError)
-
-      // Suscribirse a cada canal de conversación
-      const channels: { name: string; type: string }[] = []
-
-      chats.forEach((chat) => {
-        //si el chat es un grupo no suscribirse
-        if (chat.is_group || chat.id === undefined || chat.id === null) {
-          console.log(`⏭️ Saltando suscripción a canal de grupo: conversation.${chat.id}`)
-          return; // Saltar suscripción a canales de grupos
-        }
-
-        const channelName = `conversation.${chat.id}`
-
-        try {
-          const channel = echo.private(channelName)
-
-          const handler = (event: any) => {
-            console.log(`💌 Mensaje recibido en chat ${chat.id}:`, event)
-            handleNewMessage(event)
-          }
-
-          channel.listen('.message.sent', handler)
-
-          channel.subscribed(() => {
-            console.log(`✅ Suscrito a conversación: ${channelName}`)
-          })
-
-          channels.push({ name: channelName, type: 'conversation' })
-        } catch (error) {
-          console.error(`❌ Error suscribiendo a ${channelName}:`, error)
-        }
-      })
-
-      // Suscribirse al canal de usuario para notificaciones globales
-      const userChannelName = `user.${userId}`
-
+    const query = groupQuery.trim();
+    if (!query) { setGroupResults([]); return; }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
       try {
-        const userChannel = echo.private(userChannelName)
-
-        userChannel.listen('.message.new', handlePrivateNotification)
-
-        userChannel.subscribed(() => {
-          console.log(`✅ Suscrito a canal de usuario: ${userChannelName}`)
-        })
-
-        channels.push({ name: userChannelName, type: 'user' })
-      } catch (error) {
-        console.error(`❌ Error suscribiendo a ${userChannelName}:`, error)
+        const results = await searchUsers(query);
+        if (!cancelled) setGroupResults(results.slice(0, 10));
+      } catch {
+        if (!cancelled) setGroupCreateError("No se pudo buscar personas. Comprueba la conexión e inténtalo de nuevo.");
       }
+    }, 250);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [groupQuery]);
 
-      // Cleanup
-      return () => {
-        console.log("🧹 Limpiando", channels.length, "canales...")
+  const applyReadCount = useCallback((conversationId: number, unreadCount: number) => {
+    const normalizedCount = Math.max(0, unreadCount);
+    unreadVersionsRef.current.set(conversationId, (unreadVersionsRef.current.get(conversationId) ?? 0) + 1);
+    unreadCountsRef.current.set(conversationId, normalizedCount);
+    setChats((previous) => previous.map((chat) => chat.id === conversationId
+      ? { ...chat, unread_count: normalizedCount }
+      : chat));
+    setSelectedChat((current) => current?.id === conversationId
+      ? { ...current, unread_count: normalizedCount }
+      : current);
+  }, []);
 
-        channels.forEach(({ name, type }) => {
-          try {
-            echo.leave(name)
-            console.log(`✅ Canal ${type} ${name} limpiado`)
-          } catch (error) {
-            console.error(`❌ Error limpiando canal ${name}:`, error)
-          }
-        })
-
-        // Limpiar listeners de conexión
-        connection.unbind('connected', onConnected)
-        connection.unbind('disconnected', onDisconnected)
-        connection.unbind('error', onError)
+  const confirmRead = useCallback(async (conversationId: number) => {
+    if (!isActive()) return;
+    const versionAtRequest = unreadVersionsRef.current.get(conversationId) ?? 0;
+    const requestSequence = (readRequestSequencesRef.current.get(conversationId) ?? 0) + 1;
+    readRequestSequencesRef.current.set(conversationId, requestSequence);
+    try {
+      const result = await markMessagesAsRead(conversationId);
+      if (
+        readRequestSequencesRef.current.get(conversationId) === requestSequence
+        && (unreadVersionsRef.current.get(conversationId) ?? 0) === versionAtRequest
+      ) {
+        applyReadCount(conversationId, result.unread_count);
       }
-
-    } catch (error) {
-      console.error('❌ Error al configurar WebSockets:', error)
+      setReadError(null);
+    } catch (requestError) {
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setReadError(errorMessage(requestError));
     }
-  }, [echo, userId, chats, handleNewMessage, handlePrivateNotification])
+  }, [applyReadCount, isActive]);
 
-  // Suscribirse al canal de conversación
+  const loadConversation = useCallback(async (chat: Chat, preserveGroupPanel = false) => {
+    // Secuencia de cargas: cualquier respuesta que no sea la última se descarta.
+    const requestId = ++loadSequenceRef.current;
+    // Invalida también cargas de historial de la conversación anterior.
+    earlierRequestSequenceRef.current += 1;
+    selectedChatRef.current = chat;
+    setSelectedChat(chat);
+    setMessages([]);
+    setMessageError(null);
+    setReadError(null);
+    setReactionError(null);
+    setPinError(null);
+    setLoadingMessages(true);
+    // Cada carga reinicia la paginación: la respuesta inicial trae los últimos 50.
+    hasMoreHistoryRef.current = true;
+    loadingEarlierRef.current = false;
+    preserveScrollRef.current = null;
+    setHasMoreHistory(true);
+    setLoadingEarlier(false);
+    setHistoryError(null);
+    setView("chat");
+    if (!preserveGroupPanel) setGroupPanelOpen(false);
+    setSearch("");
+    try {
+      const loaded = await fetchMessages(chat.id);
+      // Otra carga más nueva o otro chat seleccionado: no tocar estado ni lectura.
+      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      setMessages(uniqueMessages(loaded));
+      // Si la primera página viene incompleta no hay historial anterior.
+      const more = loaded.length >= MESSAGES_PAGE_SIZE;
+      hasMoreHistoryRef.current = more;
+      setHasMoreHistory(more);
+      applyReadCount(chat.id, 0);
+      setSessionExpired(false);
+      if (isActive()) await confirmRead(chat.id);
+    } catch (requestError) {
+      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setMessageError(errorMessage(requestError));
+    } finally {
+      if (loadSequenceRef.current === requestId && selectedChatRef.current?.id === chat.id) {
+        setLoadingMessages(false);
+      }
+    }
+  }, [applyReadCount, confirmRead, isActive]);
+
+  // Tras reconectar, pide la última página y la fusiona con lo ya cargado. No
+  // reinicia páginas antiguas, no borra mensajes ni fuerza scroll al final: sólo
+  // añade lo que faltaba, con el mismo orden y deduplicación.
+  const refreshConversationMessages = useCallback(async (chat: Chat) => {
+    const requestId = ++loadSequenceRef.current;
+    try {
+      const latest = await fetchMessages(chat.id);
+      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      setMessages((previous) => uniqueMessages([...previous, ...latest]));
+      setMessageError(null);
+      setSessionExpired(false);
+      if (isActive()) await confirmRead(chat.id);
+    } catch (requestError) {
+      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setMessageError(errorMessage(requestError));
+    } finally {
+      // Si el refresco invalida una carga completa en vuelo, también deja de
+      // mostrarse su indicador de carga.
+      if (loadSequenceRef.current === requestId && selectedChatRef.current?.id === chat.id) {
+        setLoadingMessages(false);
+      }
+    }
+  }, [confirmRead, isActive]);
+
+  const acceptTransferOffer = useCallback(async () => {
+    if (!transferOffer) return;
+    setTransferBusy(true); setTransferError(null); setTransferNotice(null);
+    try {
+      await acceptOwnershipTransfer(transferOffer.conversationId);
+      const list = await loadChats();
+      const updated = list?.find((chat) => chat.id === transferOffer.conversationId);
+      if (updated && selectedChat?.id === updated.id) await loadConversation(updated);
+      setTransferOffer(null);
+      setTransferVersion((version) => version + 1);
+      setTransferNotice("Ahora eres creador del grupo.");
+    } catch (requestError) {
+      setTransferError(errorMessage(requestError));
+    } finally {
+      setTransferBusy(false);
+    }
+  }, [transferOffer, loadChats, selectedChat?.id, loadConversation]);
+
+  const declineTransferOffer = useCallback(async () => {
+    if (!transferOffer) return;
+    setTransferBusy(true); setTransferError(null); setTransferNotice(null);
+    try {
+      await declineOwnershipTransfer(transferOffer.conversationId);
+      setTransferOffer(null);
+      setTransferVersion((version) => version + 1);
+      setTransferNotice("Oferta de transferencia rechazada. Los roles no cambiaron.");
+    } catch (requestError) {
+      setTransferError(errorMessage(requestError));
+    } finally {
+      setTransferBusy(false);
+    }
+  }, [transferOffer]);
+
+  const reconcilePendingTransfer = useCallback(async (
+    list: Chat[],
+    conversationId?: number,
+    expectedSequence?: number,
+  ): Promise<boolean> => {
+    if (!userId) return false;
+    const groups = list.filter((chat) => chat.is_group && (!conversationId || chat.id === conversationId));
+    if (conversationId && groups.length === 0) {
+      if (expectedSequence === undefined || transferEventSequenceRef.current === expectedSequence) {
+        setPendingTransferConversationIds((previous) => previous.filter((id) => id !== conversationId));
+        setTransferOffer((previous) => previous?.conversationId === conversationId ? null : previous);
+      }
+      return true;
+    }
+    if (groups.length === 0) {
+      if (expectedSequence === undefined || transferEventSequenceRef.current === expectedSequence) {
+        setPendingTransferConversationIds([]);
+        setTransferOffer(null);
+      }
+      return true;
+    }
+    const profiles = await Promise.allSettled(groups.map((chat) => fetchGroupProfile(chat.id)));
+    if (expectedSequence !== undefined && transferEventSequenceRef.current !== expectedSequence) return false;
+    const successfulProfiles = profiles.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []);
+    const successfulIds = new Set(successfulProfiles.map((profile) => profile.id));
+    const failedIds = new Set(groups.filter((_, index) => (
+      profiles[index].status === "rejected"
+      || !profiles[index].value
+    )).map((chat) => chat.id));
+    const relevantOffers = successfulProfiles
+      .map((profile) => offerFromProfile(profile, userId))
+      .filter((offer): offer is TransferOffer => offer !== null);
+
+    setPendingTransferConversationIds((previous) => {
+      const next = new Set(previous);
+      if (!conversationId) {
+        const listedGroupIds = new Set(groups.map((chat) => chat.id));
+        for (const id of next) if (!listedGroupIds.has(id)) next.delete(id);
+      }
+      for (const profile of successfulProfiles) {
+        if (pendingTransferInvolvesUser(profile, userId)) next.add(profile.id);
+        else next.delete(profile.id);
+      }
+      return next.size === previous.length && [...next].every((id) => previous.includes(id))
+        ? previous
+        : [...next].sort((first, second) => first - second);
+    });
+
+    if (relevantOffers.length > 0) {
+      setTransferOffer(relevantOffers[0]);
+    } else if (conversationId !== undefined && successfulIds.has(conversationId)) {
+      setTransferOffer((previous) => previous?.conversationId === conversationId ? null : previous);
+    } else if (!conversationId && failedIds.size === 0) {
+      setTransferOffer(null);
+    } else if (!conversationId) {
+      setTransferOffer((previous) => (
+        previous && successfulIds.has(previous.conversationId)
+          ? null
+          : previous
+      ));
+    }
+    // Un resultado parcial no se trata como confirmación de los grupos que fallaron.
+    return successfulProfiles.length === groups.length;
+  }, [userId]);
+
+  const applyPendingTransferProfile = useCallback((profile: GroupProfile) => {
+    if (!userId) return;
+    if (pendingTransferInvolvesUser(profile, userId)) {
+      setPendingTransferConversationIds((previous) => previous.includes(profile.id)
+        ? previous
+        : [...previous, profile.id].sort((first, second) => first - second));
+    } else {
+      setPendingTransferConversationIds((previous) => previous.filter((id) => id !== profile.id));
+    }
+    const offer = offerFromProfile(profile, userId);
+    if (offer) setTransferOffer(offer);
+    else setTransferOffer((previous) => previous?.conversationId === profile.id ? null : previous);
+  }, [userId]);
+
+  const refreshTransferState = useCallback(async (
+    conversationId: number,
+    notice: string,
+    refreshConversation = false,
+  ) => {
+    const sequence = ++transferEventSequenceRef.current;
+    if (groupPanelOpen && selectedChat?.is_group && selectedChat.id === conversationId) {
+      setTransferVersion((version) => version + 1);
+    }
+    const list = await loadChats();
+    if (!list || transferEventSequenceRef.current !== sequence) return;
+    if (refreshConversation && selectedChat?.id === conversationId) {
+      const updated = list.find((chat) => chat.id === conversationId) ?? selectedChat;
+      await loadConversation(updated, groupPanelOpen);
+    }
+    const reconciled = await reconcilePendingTransfer(list, conversationId, sequence);
+    if (!reconciled || transferEventSequenceRef.current !== sequence) return;
+    setTransferNotice(notice);
+  }, [groupPanelOpen, loadChats, loadConversation, reconcilePendingTransfer, selectedChat]);
+
+  const refreshPendingTransferProfile = useCallback(async (conversationId: number) => {
+    const sequence = ++transferEventSequenceRef.current;
+    if (groupPanelOpen && selectedChat?.is_group && selectedChat.id === conversationId) {
+      setTransferVersion((version) => version + 1);
+    }
+    try {
+      const profile = await fetchGroupProfile(conversationId);
+      if (transferEventSequenceRef.current !== sequence) return;
+      applyPendingTransferProfile(profile);
+    } catch (requestError) {
+      if (transferEventSequenceRef.current !== sequence) return;
+      if ((requestError as { response?: { status?: number } })?.response?.status === 401) {
+        setSessionExpired(true);
+      }
+      // Si falla la reconciliación, se conserva la oferta previamente confirmada.
+      setTransferError(errorMessage(requestError));
+    }
+  }, [applyPendingTransferProfile, groupPanelOpen, selectedChat]);
+
+  const hydrateInitialTransferState = useCallback(async () => {
+    if (
+      !userId
+      || initialHydratedUserIdRef.current === userId
+      || initialHydrationInProgressRef.current
+    ) return;
+    initialHydrationInProgressRef.current = true;
+    const sequence = ++transferEventSequenceRef.current;
+    try {
+      const list = await loadChats();
+      if (!list) return;
+      if (transferEventSequenceRef.current !== sequence) {
+        setTransferError("La sincronización quedó desactualizada. Vuelve a intentarlo.");
+        return;
+      }
+      const reconciled = await reconcilePendingTransfer(list, undefined, sequence);
+      if (!reconciled || transferEventSequenceRef.current !== sequence) {
+        setTransferError("No se pudo actualizar el estado de las transferencias. Comprueba la conexión e inténtalo de nuevo.");
+        return;
+      }
+      initialHydratedUserIdRef.current = userId;
+      setTransferError(null);
+    } finally {
+      initialHydrationInProgressRef.current = false;
+    }
+  }, [userId, loadChats, reconcilePendingTransfer]);
+
+  const retryInitialTransferHydration = useCallback(async () => {
+    initialHydratedUserIdRef.current = null;
+    await hydrateInitialTransferState();
+  }, [hydrateInitialTransferState]);
+
   useEffect(() => {
-    if (!echo || !selectedChat || !userId) {
-      console.log('⏳ Esperando echo, selectedChat o userId')
-      return
-    }
-    if (selectedChat.latest_message === undefined || selectedChat.latest_message === null) {
-      console.log('⏳ El chat seleccionado no tiene ID definido, no se suscribe a WebSocket')
-      return
-    }
-    console.log(`📡 Suscribiéndose a conversación: ${selectedChat.id}`)
+    void hydrateInitialTransferState();
+  }, [userId, hydrateInitialTransferState]);
 
-    console.log(`📡 Configurando listener para conversación: ${selectedChat.id}`)
+  useEffect(() => {
+    if (!selectedChat || view !== "chat") return;
+    const onActive = () => {
+      if (isActive()) void confirmRead(selectedChat.id);
+    };
+    document.addEventListener("visibilitychange", onActive);
+    window.addEventListener("focus", onActive);
+    window.addEventListener("blur", onActive);
+    const interval = window.setInterval(onActive, 30_000);
+    onActive();
+    return () => {
+      document.removeEventListener("visibilitychange", onActive);
+      window.removeEventListener("focus", onActive);
+      window.removeEventListener("blur", onActive);
+      window.clearInterval(interval);
+    };
+  }, [selectedChat?.id, view, confirmRead, isActive]);
+
+  const addIncomingMessage = useCallback((message: Message) => {
+    if (!message?.id) return;
+    // Los eventos también pasan por la allowlist: no se inserta ningún campo
+    // fuera del contrato aunque el payload de Reverb venga completo.
+    const normalized = safeMessage(message);
+    setMessages((previous) => uniqueMessages([...previous, normalized]));
+    setChats((previous) => previous.map((chat) => chat.id === normalized.conversation_id
+      ? { ...chat, latest_message: { id: normalized.id, conversation_id: normalized.conversation_id, user_id: normalized.user_id, content: normalized.content, type: normalized.type, created_at: normalized.created_at, reactions: normalized.reactions ?? [] } }
+      : chat));
+  }, []);
+
+  const updateMessageReactions = useCallback((
+    messageId: number,
+    update: (current: MessageReaction[]) => MessageReaction[],
+  ) => {
+    setMessages((previous) => previous.map((message) => (
+      message.id === messageId
+        ? { ...message, reactions: update(message.reactions ?? []) }
+        : message
+    )));
+  }, []);
+
+  // Actualización optimista con rollback. El backend es la fuente de verdad:
+  // la respuesta REST o el evento `message.reaction` reconcilian el agregado.
+  const handleReaction = useCallback(async (message: Message, emoji: ReactionEmoji) => {
+    if (selectedChatRef.current?.archived_at) return;
+    if (reactionBusyRef.current.has(message.id)) return;
+
+    const previous = message.reactions ?? [];
+    const removing = previous.some((reaction) => reaction.reacted_by_me && reaction.emoji === emoji);
+
+    reactionBusyRef.current.add(message.id);
+    setReactionBusyIds((current) => new Set(current).add(message.id));
+    setReactionError(null);
+    updateMessageReactions(message.id, () => toggleReactionOptimistically(previous, emoji));
 
     try {
-      const channelName = `conversation.${selectedChat.id}`
-      const conversationChannel = echo.private(channelName)
-
-      console.log(`🎧 Escuchando evento 'message.sent' en canal: ${channelName}`)
-
-      // ✅ Escuchar el evento CORRECTAMENTE
-      conversationChannel.listen('.message.sent', (event: any) => {
-        console.log('💌 EVENTO RECIBIDO EN FRONTEND:', event)
-        console.log('📦 Datos del mensaje message.sent', event.message)
-
-        handleNewMessage(event)
-      })
-
-
-      conversationChannel.error((error: any) => {
-        console.error('❌ Error en canal de conversación:', error)
-      })
-
-      // ✅ Verificar estado de la suscripción
-      conversationChannel.subscribed(() => {
-        console.log('✅ Suscrito correctamente al canal:', channelName)
-      })
-
-      return () => {
-        console.log(`🧹 Limpiando canal: ${channelName}`)
-        conversationChannel.stopListening('.message.sent')
-        echo.leave(channelName)
-      }
-
-    } catch (error) {
-      console.error('❌ Error al configurar el canal:', error)
+      const response = removing
+        ? await removeMessageReaction(message.id)
+        : await addMessageReaction(message.id, emoji);
+      updateMessageReactions(message.id, () => response.reactions);
+    } catch (requestError) {
+      updateMessageReactions(message.id, () => previous);
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setReactionError("No se pudo guardar tu reacción. Inténtalo de nuevo.");
+    } finally {
+      reactionBusyRef.current.delete(message.id);
+      setReactionBusyIds((current) => {
+        const next = new Set(current);
+        next.delete(message.id);
+        return next;
+      });
     }
-  }, [echo, selectedChat, userId, handleNewMessage])
+  }, [updateMessageReactions]);
 
-// #endregion
-  // Scroll automático
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
-  }, [messages])
+  // El backend es la fuente de verdad del fijado (spec 008): sólo se refleja su
+  // respuesta en la lista y en la conversación abierta, sin tocar contadores.
+  const applyPinnedMessage = useCallback((conversationId: number, pinned: Message | null) => {
+    setChats((previous) => previous.map((chat) => chat.id === conversationId
+      ? { ...chat, pinned_message: pinned }
+      : chat));
+    setSelectedChat((current) => current?.id === conversationId
+      ? { ...current, pinned_message: pinned }
+      : current);
+  }, []);
 
-  // useEffect para ocultar chats cuando se presione esc
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setSelectedChat(null)
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown)
-    return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [])
-
-  // useEffect para mostrar que hay mensajes nuevos en la pestaña del navegador
-  useEffect(() => {
-    let unread_count = 0
-    chats.forEach(chat => {
-      if (chat.unread_count > 0) {
-        unread_count += chat.unread_count
-      }
-    })
-    document.title = `Nexo Chat${unread_count > 0 ? `(${unread_count})` : ''} - Message${unread_count !== 1 ? 's' : ''}`
-
-    return () => { document.title = "Nexo Chat" }
-  }, [selectedChat])
-
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!newMessage.trim() || !selectedChat) return
-
+  const handlePin = useCallback(async (message: Message) => {
+    const chat = selectedChatRef.current;
+    if (!chat || chat.archived_at || pinBusy) return;
+    if (!canPinMessages(chat, userId)) return;
+    // Si el mensaje ya es el fijado, la misma acción lo quita.
+    const removing = chat.pinned_message?.id === message.id;
+    setPinBusy(true);
+    setPinError(null);
     try {
-      const content: SendMessageResponse = {
-        content: newMessage,
-        type: "text",
-        file_path: null,
+      const result = removing
+        ? await unpinMessage(chat.id)
+        : await pinMessage(chat.id, message.id);
+      if (selectedChatRef.current?.id !== chat.id) return;
+      applyPinnedMessage(chat.id, result.pinned);
+    } catch (requestError) {
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setPinError(status === 403
+        ? "No tienes permiso para fijar mensajes en esta conversación."
+        : "No se pudo actualizar el mensaje fijado. Inténtalo de nuevo.");
+    } finally {
+      setPinBusy(false);
+    }
+  }, [applyPinnedMessage, pinBusy, userId]);
+
+  // Borrado sólo para mi lista (spec 009). Se confirma antes de llamar; si la
+  // petición falla se conserva la conversación y se muestra el error.
+  const handleDeleteConversation = useCallback(async () => {
+    const chat = selectedChatRef.current;
+    if (!chat || deleteBusy) return;
+    const confirmed = window.confirm("¿Eliminar esta conversación de tu lista? Los demás participantes seguirán viéndola");
+    if (!confirmed) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      await deleteConversation(chat.id);
+      // Sólo desaparece de mi lista: el backend conserva el historial ajeno y
+      // el chat reaparece si llega un mensaje nuevo.
+      setChats((previous) => previous.filter((item) => item.id !== chat.id));
+      setPendingTransferConversationIds((previous) => previous.filter((id) => id !== chat.id));
+      setTransferOffer((previous) => (previous?.conversationId === chat.id ? null : previous));
+      selectedChatRef.current = null;
+      setSelectedChat(null);
+      setMessages([]);
+      setLoadingMessages(false);
+      setLoadingEarlier(false);
+      setMessageError(null);
+      setReadError(null);
+      setReactionError(null);
+      setPinError(null);
+      setComposerError(null);
+      setHistoryError(null);
+      setDownloadingError(null);
+      setReplyTo(null);
+      setGroupPanelOpen(false);
+      clearSelectedFile();
+      setView("chat");
+    } catch (requestError) {
+      const status = (requestError as { response?: { status?: number } })?.response?.status;
+      if (status === 401) setSessionExpired(true);
+      setDeleteError(deleteErrorMessage(requestError));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }, [clearSelectedFile, deleteBusy]);
+
+  // Atajo de ratón: doble clic en la burbuja abre «Responder». Se ignora en
+  // controles interactivos y en grupos archivados. No se mira la selección de
+  // texto porque el propio doble clic selecciona una palabra en el navegador.
+  const handleBubbleDoubleClick = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    message: Message,
+  ) => {
+    if (selectedChat?.archived_at) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('button, a, audio, input, textarea, select, [role="button"]')) return;
+    setReplyTo(message);
+    textAreaRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!echo || !userId) return;
+    const connection = echo.connector.pusher.connection;
+    const onConnected = () => {
+      setConnected(true);
+      const sequence = ++transferEventSequenceRef.current;
+      if (groupPanelOpen && selectedChat?.is_group) {
+        // El GET de grupo reconcilia roles y ofertas que pudieron cambiar offline.
+        setTransferVersion((version) => version + 1);
       }
-      await sendMessage(selectedChat.id, content)
-      setNewMessage("")
-    } catch (error) {
-      console.error("Error sending message:", error)
-    }
-  }
-
-  const handleChatSelect = async (chat: Chat) => {
-    setSelectedChat(chat)
-    //actualizar el unread a 0 en la lista de chats
-    setChats(prevChats =>
-      prevChats.map(c =>
-        c.id === chat.id
-          ? { ...c, unread_count: 0 }
-          : c
-      )
-    )
-    console.log(selectedChat)
-    //si el chat tiene -1 en su id retornarx
-    if (chat.participants.length < 2 || chat.latest_message == null || chat.latest_message == undefined) {
-     setSelectedChat(null) // Limpiar mensajes para nuevo chat
-      console.log("🆕 Creando nuevo chat con usuario:", chat)
-      //fetchData y selectChat
-      await createChat([chat.id, userId])
-      // setChats(prevChats=>{
-      //   prevChats.map(c=>{
-      //     c.id === chat.id
-      //     ?{ ...c, participants: newChat.participants}
-      //     : c
-      //   })
-      // })
-      await handleFetchChats()
-    
-      //return
-    }
-    // Cargar mensajes del chat seleccionado
-    try {
-      const messagesData = await fetchMessages(chat.id)
-      setMessages(messagesData)
-    } catch (error) {
-      console.error("Error fetching messages:", error)
-    }
-  }
-  const handleSearchNewChat = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const query = e.target.value.toLowerCase()
-    if(query.length==0){
-      await handleFetchChats()
-      return
-    }
-    if (query.length < 3) return
-    //setMessages([])
-    try {
-      const data = await searchUsers(query)
-
-      const filteredChats: Chat[] = chats.filter(chat =>
-        chat.name?.toLowerCase().includes(query)
-      )//filtra el chat por nombre unicamente
-
-      data.forEach((user: any) => {
-        const alreadyInChats = filteredChats.some(chat =>
-          //!chat.is_group &&
-          chat.participants?.some(p => p.id === user.id) ||
-          chat.name == user.name
-        )//filtra si el resultado no es un grupo y si existe un nombre que ya esta registrado en el chat filtrado
-        console.log(alreadyInChats)
-        if (!alreadyInChats) {//si no esta en el chat
-          console.log("se agrego el usuario: ", user)
-          const fakeChat = userToChat(user, userId)
-          filteredChats.push(fakeChat)
+      void (async () => {
+        const list = await loadChats();
+        // Se lee la selección actual (no la del cierre del efecto) para no
+        // refrescar una conversación que la persona ya abandonó.
+        const currentConversation = selectedChatRef.current;
+        if (list && currentConversation) {
+          const refreshedSelected = list.find((chat) => chat.id === currentConversation.id);
+          if (refreshedSelected) void refreshConversationMessages(refreshedSelected);
         }
-      })
+        // Al reconectar, la oferta pendiente se reconcilia con el backend.
+        if (list && await reconcilePendingTransfer(list, undefined, sequence)) {
+          initialHydratedUserIdRef.current = userId;
+          setTransferError(null);
+        }
+      })();
+    };
+    // Sin WebSocket no se inventa presencia: se vuelve al respaldo REST hasta
+    // que el canal de presencia confirme de nuevo con `here`.
+    const onDisconnected = () => {
+      setConnected(false);
+      setPresenceReady(false);
+      setOnlineUserIds(new Set());
+    };
+    const onError = () => {
+      setConnected(false);
+      setPresenceReady(false);
+      setOnlineUserIds(new Set());
+    };
+    connection.bind("connected", onConnected);
+    connection.bind("disconnected", onDisconnected);
+    connection.bind("error", onError);
+    setConnected(connection.state === "connected");
 
+    const personalChannel = echo.private(`user.${userId}`);
+    const onNewMessage = (event: { message?: Message; conversation_id?: number; unread_count?: number }) => {
+      const conversationId = Number(event.conversation_id ?? event.message?.conversation_id);
+      if (!conversationId) return;
+      if (event.message && selectedChat?.id === conversationId) {
+        addIncomingMessage(event.message);
+        if (isActive()) void confirmRead(conversationId);
+      }
+      // Suena si no estás leyendo esa conversación con la ventana activa o si
+      // el mensaje te menciona. Las menciones propias nunca suenan.
+      const readingThisChat = selectedChat?.id === conversationId && isActive();
+      const ownMessage = event.message?.user_id === userId;
+      const mentionedMe = Boolean(event.message?.mentions?.some((mention) => mention.id === userId));
+      if (!ownMessage && (mentionedMe || !readingThisChat)) playNotificationSound();
+      if (typeof event.unread_count === "number") applyReadCount(conversationId, event.unread_count);
+      void loadChats();
+    };
+    const onMessageRead = (event: { conversation_id: number; user_id: number; unread_count: number }) => {
+      if (event.user_id === userId && Number.isFinite(event.unread_count)) {
+        applyReadCount(event.conversation_id, event.unread_count);
+      }
+    };
+    const onTransferOffered = (event: { conversation_id: number }) => {
+      const conversationId = Number(event.conversation_id);
+      if (!Number.isInteger(conversationId) || conversationId <= 0) return;
+      setTransferNotice(null);
+      setTransferError(null);
+      setPendingTransferConversationIds((previous) => previous.includes(conversationId)
+        ? previous
+        : [...previous, conversationId].sort((first, second) => first - second));
+      void refreshPendingTransferProfile(conversationId);
+    };
+    const onTransferCancelled = (event: { conversation_id: number }) => {
+      void refreshTransferState(
+        Number(event.conversation_id),
+        "Se actualizó el estado de transferencia y se comprobó la oferta vigente.",
+      );
+    };
+    const onTransferDeclined = (event: { conversation_id: number }) => {
+      void refreshTransferState(
+        Number(event.conversation_id),
+        "Se actualizó el estado de transferencia y se comprobó la oferta vigente.",
+      );
+    };
+    personalChannel.listen(".message.new", onNewMessage);
+    personalChannel.listen(".message.read", onMessageRead);
+    personalChannel.listen(".ownership.transfer.offered", onTransferOffered);
+    personalChannel.listen(".ownership.transfer.cancelled", onTransferCancelled);
+    personalChannel.listen(".ownership.transfer.declined", onTransferDeclined);
 
-      setChats(filteredChats)
-    } catch (err) {
-      console.error("Error searching users:", err)
+    const conversationChannels = new Map<number, ReturnType<typeof echo.private>>();
+    if (selectedChat) {
+      const channel = echo.private(`conversation.${selectedChat.id}`);
+      conversationChannels.set(selectedChat.id, channel);
+      channel.listen(".message.sent", (event: { message?: Message }) => {
+        if (event.message?.conversation_id === selectedChat.id) addIncomingMessage(event.message);
+      });
+      channel.listen(".message.reaction", (event: {
+        conversation_id?: number;
+        message_id?: number;
+        user_id?: number;
+        emoji?: unknown;
+        reactions?: unknown;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        const messageId = Number(event.message_id);
+        if (!Number.isInteger(messageId)) return;
+        setMessages((previous) => previous.map((message) => (
+          message.id === messageId
+            ? { ...message, reactions: applyReactionEvent(message.reactions, event, userId) }
+            : message
+        )));
+      });
+      // El evento sólo trae ids: si el mensaje ya está cargado se usa tal cual y
+      // no se recarga nada; si no, se reconcilia la lista para obtener el
+      // `pinned_message` serializado. Nunca se mueve el scroll ni el contador.
+      channel.listen(".message.pinned", (event: {
+        conversation_id?: number;
+        message_id?: number;
+        pinned_by?: number;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        const messageId = Number(event.message_id);
+        if (!Number.isInteger(messageId)) return;
+        const loaded = messagesRef.current.find((message) => message.id === messageId);
+        if (loaded) applyPinnedMessage(selectedChat.id, loaded);
+        else void loadChats();
+      });
+      channel.listen(".message.unpinned", (event: {
+        conversation_id?: number;
+        message_id?: number;
+        pinned_by?: number;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        applyPinnedMessage(selectedChat.id, null);
+      });
     }
-  }
 
-  const showProfile = () => setCurrentView("profile")
-  const backToChat = () => setCurrentView("chat")
+    const pendingConversationIds = new Set([
+      ...pendingTransferConversationIds,
+      ...(selectedChat ? [selectedChat.id] : []),
+    ]);
+    for (const conversationId of pendingConversationIds) {
+      let channel = conversationChannels.get(conversationId);
+      if (!channel) {
+        channel = echo.private(`conversation.${conversationId}`);
+        conversationChannels.set(conversationId, channel);
+      }
+      channel.listen(".ownership.transfer.accepted", (event: { conversation_id: number }) => {
+        if (Number(event.conversation_id) !== conversationId) return;
+        void refreshTransferState(
+          conversationId,
+          "La propiedad del grupo cambió. Los roles ya están actualizados.",
+          true,
+        );
+      });
+      if (pendingTransferConversationIds.includes(conversationId)) {
+        channel.subscribed(() => {
+          // La confirmación del handshake cierra la ventana entre el GET inicial y la suscripción al canal.
+          void refreshPendingTransferProfile(conversationId);
+        });
+      }
+    }
 
-  if (currentView === "profile") {
-    return <ProfileView onBack={backToChat} onLogout={onLogout} />
-  }
+    return () => {
+      personalChannel.stopListening(".message.new");
+      personalChannel.stopListening(".message.read");
+      personalChannel.stopListening(".ownership.transfer.offered");
+      personalChannel.stopListening(".ownership.transfer.cancelled");
+      personalChannel.stopListening(".ownership.transfer.declined");
+      echo.leave(`user.${userId}`);
+      for (const [conversationId, channel] of conversationChannels) {
+        if (selectedChat?.id === conversationId) {
+          channel.stopListening(".message.sent");
+          channel.stopListening(".message.reaction");
+          channel.stopListening(".message.pinned");
+          channel.stopListening(".message.unpinned");
+        }
+        channel.stopListening(".ownership.transfer.accepted");
+        echo.leave(`conversation.${conversationId}`);
+      }
+      connection.unbind("connected", onConnected);
+      connection.unbind("disconnected", onDisconnected);
+      connection.unbind("error", onError);
+    };
+  }, [echo, userId, selectedChat?.id, selectedChat, pendingTransferConversationIds, groupPanelOpen, applyReadCount, addIncomingMessage, confirmRead, isActive, loadChats, refreshConversationMessages, reconcilePendingTransfer, refreshPendingTransferProfile, refreshTransferState, applyPinnedMessage]);
+
+  useEffect(() => {
+    const unread = chats.reduce((total, chat) => total + Math.max(0, chat.unread_count), 0);
+    document.title = unread ? `NexoChat (${unread})` : "NexoChat";
+    return () => { document.title = "NexoChat"; };
+  }, [chats]);
+
+  useEffect(() => {
+    if (!newGroupOpen) return;
+    groupNameInputRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") setNewGroupOpen(false); };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [newGroupOpen]);
+
+  useEffect(() => {
+    if (!emojiOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (event.target instanceof Node && !emojiPanelRef.current?.contains(event.target)) setEmojiOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setEmojiOpen(false); };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onPointer); document.removeEventListener("keydown", onKey); };
+  }, [emojiOpen]);
+
+  // Escape global (spec 008): cada overlay conserva su propio Escape; sólo se
+  // cierra la conversación cuando no hay ninguno abierto ni una respuesta
+  // citada en curso. En la vista de perfil, Escape vuelve a los chats.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (view === "profile") {
+        setView("chat");
+        return;
+      }
+      if (view !== "chat") return;
+      if (newGroupOpen || groupPanelOpen || emojiOpen || mentionTrigger || reactionPickerOpen) return;
+      if (replyTo) return;
+      if (!selectedChatRef.current) return;
+      selectedChatRef.current = null;
+      setSelectedChat(null);
+      setMessages([]);
+      setMessageError(null);
+      setPinError(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [view, newGroupOpen, groupPanelOpen, emojiOpen, mentionTrigger, reactionPickerOpen, replyTo]);
+
+  const directChatFor = useCallback((personId: number) => chats.find((chat) => !chat.is_group && chat.participants.some((participant) => participant.id === personId)), [chats]);
+
+  const selectPerson = async (person: UserSearchResult) => {
+    const existing = directChatFor(person.id);
+    if (existing) { await loadConversation(existing); return; }
+    if (!userId) return;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      await createChat([person.id, userId]);
+      const updatedChats = await fetchChats();
+      setChats(updatedChats);
+      const conversation = updatedChats.find((chat) => !chat.is_group && chat.participants.some((participant) => participant.id === person.id));
+      if (conversation) await loadConversation(conversation);
+      else setSearchError("La conversación se creó, pero no apareció en la lista. Actualiza para volver a intentarlo.");
+    } catch (requestError) {
+      setSearchError(errorMessage(requestError));
+    } finally { setSearching(false); }
+  };
+
+  const toggleGroupSelection = (personId: number) => {
+    setGroupSelection((previous) => previous.includes(personId)
+      ? previous.filter((id) => id !== personId)
+      : previous.length < 99 ? [...new Set([...previous, personId])] : previous);
+    setGroupCreateError(null);
+  };
+
+  const createGroup = async (event: FormEvent) => {
+    event.preventDefault();
+    if (groupSelection.length === 0 || !groupName.trim()) {
+      setGroupCreateError("Escribe un nombre y selecciona al menos a otra persona.");
+      return;
+    }
+    if (groupSelection.length > 99) {
+      setGroupCreateError("Un grupo admite hasta 100 participantes, incluido el creador.");
+      return;
+    }
+    setGroupCreating(true); setGroupCreateError(null);
+    try {
+      const created = await createChat([...new Set(groupSelection)], groupName.trim(), true);
+      const updatedChats = await fetchChats();
+      setChats(updatedChats);
+      const group = updatedChats.find((chat) => chat.id === created.id) ?? created;
+      setNewGroupOpen(false); setGroupName(""); setGroupQuery(""); setGroupSelection([]); setGroupResults([]);
+      await loadConversation(group);
+    } catch (requestError) { setGroupCreateError(errorMessage(requestError)); }
+    finally { setGroupCreating(false); }
+  };
+
+  const handleSend = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (sending) return;
+    if (!selectedChat || selectedChat.archived_at || (!composer.trim() && !selectedFile)) return;
+    const text = composer.trim();
+    const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
+    setSending(true); setComposerError(null); setUploadProgress(selectedFile ? 0 : null);
+    try {
+      let sentMessage: Message;
+      if (selectedFile) {
+        sentMessage = await uploadMessageAttachment(
+          selectedChat.id,
+          selectedFile,
+          text,
+          replyTo?.id,
+          setUploadProgress,
+          mentionIds.length ? mentionIds : undefined,
+        );
+      } else {
+        const payload: SendMessageResponse = { content: text, type: "text" };
+        if (replyTo) payload.reply_to_message_id = replyTo.id;
+        if (mentionIds.length) payload.mentions = mentionIds;
+        sentMessage = await sendMessage(selectedChat.id, payload);
+      }
+      if (sentMessage?.id) addIncomingMessage(sentMessage);
+      setComposer(""); setSelectedFile(null); setReplyTo(null); setUploadProgress(null);
+      setSelectedMentions([]); setMentionTrigger(null);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    } catch (requestError) {
+      setComposerError(errorMessage(requestError));
+      setUploadProgress(null);
+    } finally {
+      setSending(false);
+      // Mantener el foco en el composer tras Enter (antes se perdía al deshabilitarlo).
+      window.requestAnimationFrame(() => textAreaRef.current?.focus());
+    }
+  };
+
+  const handleSendAudio = async (file: File) => {
+    if (!selectedChat || selectedChat.archived_at) {
+      throw new Error("No se puede enviar audio en esta conversación.");
+    }
+    const text = composer.trim();
+    const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
+    setSending(true);
+    setComposerError(null);
+    setUploadProgress(0);
+    setDownloadingError(null);
+    try {
+      const sentMessage = await uploadMessageAttachment(
+        selectedChat.id,
+        file,
+        text,
+        replyTo?.id,
+        setUploadProgress,
+        mentionIds.length ? mentionIds : undefined,
+      );
+      if (sentMessage?.id) addIncomingMessage(sentMessage);
+      setComposer("");
+      setReplyTo(null);
+      setUploadProgress(null);
+      setSelectedMentions([]);
+      setMentionTrigger(null);
+    } catch (requestError) {
+      setComposerError(errorMessage(requestError));
+      setUploadProgress(null);
+      throw requestError;
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // Reemplaza un rango concreto del composer y devuelve el cursor al final del
+  // texto insertado. Usa el valor actual del textarea (puede ir por delante del
+  // estado por la escritura rápida) para no perder caracteres.
+  const replaceComposerRange = (start: number, end: number, text: string) => {
+    const input = textAreaRef.current;
+    const base = input?.value ?? composer;
+    const safeStart = Math.max(0, Math.min(start, base.length));
+    const safeEnd = Math.max(safeStart, Math.min(end, base.length));
+    pendingComposerCaretRef.current = safeStart + text.length;
+    setComposer(`${base.slice(0, safeStart)}${text}${base.slice(safeEnd)}`);
+  };
+
+  // Inserta texto en el cursor. Se usa para emojis y para el salto de línea de
+  // Alt+Enter, que algunos navegadores no aplican por sí mismos.
+  const insertComposerText = (text: string) => {
+    const input = textAreaRef.current;
+    const start = input?.selectionStart ?? composer.length;
+    const end = input?.selectionEnd ?? start;
+    replaceComposerRange(start, end, text);
+  };
+
+  const updateMentionTrigger = (value: string, cursor: number | null) => {
+    if (!selectedChat?.is_group || selectedChat.archived_at) {
+      setMentionTrigger(null);
+      return;
+    }
+    const nextTrigger = mentionTriggerAt(value, cursor ?? value.length);
+    setMentionTrigger(nextTrigger);
+    if (nextTrigger) setMentionActiveIndex(0);
+  };
+
+  const selectMention = (person: ChatParticipant) => {
+    if (!mentionTrigger) return;
+    replaceComposerRange(mentionTrigger.start, mentionTrigger.end, `@${person.name} `);
+    setSelectedMentions((previous) => {
+      const withoutPerson = previous.filter((mention) => mention.id !== person.id);
+      return [...withoutPerson, { id: person.id, name: person.name }];
+    });
+    setMentionTrigger(null);
+    setMentionActiveIndex(0);
+  };
+
+  const handleComposerChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    const value = event.target.value;
+    setComposer(value);
+    updateMentionTrigger(value, event.target.selectionStart);
+  };
+
+  // Enter envía; Alt+Enter inserta un salto de línea (comportamiento habitual
+  // de mensajería). Con el autocompletado abierto, flechas y Tab navegan/confirman
+  // y Enter selecciona. Se ignora durante la composición de IME.
+  const handleComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionListOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionActiveIndex((index) => (index + 1) % mentionCandidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionActiveIndex((index) => (index - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event.nativeEvent.isComposing) {
+        // Tab confirma la persona resaltada sin mover el foco fuera del composer.
+        event.preventDefault();
+        selectMention(mentionCandidates[activeMentionIndex]);
+        return;
+      }
+    }
+    if (event.key === "Escape" && mentionTrigger) {
+      event.preventDefault();
+      setMentionTrigger(null);
+      return;
+    }
+    // Tab con la lista cerrada (o sin coincidencias) cierra y deja avanzar el foco.
+    if (event.key === "Tab" && mentionTrigger) {
+      setMentionTrigger(null);
+      return;
+    }
+    const isEnter = event.key === "Enter" || event.code === "Enter" || event.keyCode === 13;
+    if (!isEnter || event.nativeEvent.isComposing) return;
+    if (event.altKey || event.shiftKey) {
+      // Salto de línea explícito: Alt+Enter (o Shift+Enter) no dependen de la
+      // acción por defecto del navegador, que varía entre plataformas.
+      event.preventDefault();
+      insertComposerText("\n");
+      return;
+    }
+    event.preventDefault();
+    if (sending) return;
+    void handleSend();
+  };
+
+  const chooseAttachment = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const issue = validateAttachment(file);
+    if (issue) { setComposerError(issue); event.target.value = ""; return; }
+    setComposerError(null);
+    setSelectedFile(file);
+  };
+
+  // Pegar una imagen del portapapeles la adjunta como único archivo. Si el
+  // portapapeles no trae imagen no se intercepta: el texto se pega normal.
+  const handleComposerPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (selectedChat?.archived_at) return;
+    const clipboard = event.clipboardData;
+    let imageFile: File | null = null;
+    if (clipboard?.items) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const candidate = item.getAsFile();
+          if (candidate) { imageFile = candidate; break; }
+        }
+      }
+    }
+    if (!imageFile && clipboard?.files) {
+      imageFile = Array.from(clipboard.files).find((file) => file.type.startsWith("image/")) ?? null;
+    }
+    if (!imageFile) return;
+    // Hay una imagen: se evita pegar datos binarios/HTML dentro del textarea.
+    event.preventDefault();
+    // Mientras se envía no se acepta otro adjunto.
+    if (sending) return;
+    // Un adjunto por mensaje: se avisa en lugar de ignorar la imagen en silencio.
+    if (selectedFile) {
+      setComposerError("Ya hay un archivo adjunto; quítalo para pegar otro");
+      return;
+    }
+    const namedFile = withDerivedAttachmentName(imageFile);
+    const issue = validateAttachment(namedFile);
+    if (issue) { setComposerError(issue); return; }
+    setComposerError(null);
+    setSelectedFile(namedFile);
+  };
+
+  const insertEmoji = (emoji: string) => {
+    insertComposerText(emoji);
+    setEmojiOpen(false);
+  };
+
+  const downloadAttachment = async (message: Message) => {
+    setDownloadingId(message.id); setDownloadingError(null);
+    try {
+      const blob = await downloadMessageAttachment(message.id);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      // Nombre original del adjunto; si el backend no lo envía, un fallback seguro.
+      anchor.download = message.attachment?.name?.trim() || "archivo";
+      anchor.rel = "noopener noreferrer";
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (requestError) { setDownloadingError(errorMessage(requestError)); }
+    finally { setDownloadingId(null); }
+  };
+
+  const moveToMessage = (messageId: number) => {
+    document.getElementById(`message-${messageId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const selectedIds = useMemo(() => new Set(groupSelection), [groupSelection]);
+  // Sólo grupos activos y miembros distintos del autor, filtrados por prefijo.
+  const mentionCandidates = useMemo(() => {
+    if (!selectedChat?.is_group || selectedChat.archived_at || !mentionTrigger) return [];
+    const query = mentionTrigger.query.toLocaleLowerCase("es");
+    return selectedChat.participants
+      .filter((person) => person.id !== userId)
+      .filter((person) => person.name.toLocaleLowerCase("es").startsWith(query))
+      .slice(0, 8);
+  }, [selectedChat, userId, mentionTrigger]);
+  const mentionListOpen = Boolean(mentionTrigger && mentionCandidates.length > 0);
+  const activeMentionIndex = mentionCandidates.length
+    ? Math.min(mentionActiveIndex, mentionCandidates.length - 1)
+    : 0;
+  const currentTitle = selectedChat?.name ?? selectedChat?.participants.find((person) => person.id !== userId)?.name ?? "Conversación";
+  const archived = Boolean(selectedChat?.archived_at);
+  // Franja de fijado y permisos de la conversación abierta.
+  const pinnedMessage = selectedChat?.pinned_message ?? null;
+  const pinnedMessageId = pinnedMessage?.id ?? null;
+  const pinnedAuthor = pinnedMessage?.user?.name ?? "Participante";
+  const pinnedExcerpt = pinnedMessage
+    ? (pinnedMessage.content?.trim() || pinnedMessage.attachment?.name || "Archivo adjunto")
+    : "";
+  const canPin = canPinMessages(selectedChat, userId);
+
+  if (view === "profile") return <ProfileView onBack={() => setView("chat")} onLogout={onLogout} />;
 
   return (
-    <div className="flex h-screen bg-background">
-      {/* Sidebar */}
-      <div className="w-80 border-r border-border bg-card flex flex-col h-screen">
-        {/* Header */}
-        <div className="p-4 border-b border-border flex-shrink-0">
-          <div className="flex items-center justify-between mb-4">
-            <h1 className="text-xl font-bold">Chats</h1>
-            <Button variant="ghost" size="icon" onClick={showProfile}>
-              <User className="h-5 w-5" />
-            </Button>
-          </div>
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder="Search chats..." className="pl-10" onChange={handleSearchNewChat} />
-          </div>
-        </div>
-
-        {/* Chat List */}
-        <ScrollArea className="flex-1 min-h-0 max-h-full">
-          <div className="p-2">
-            {chats.map((chat) => (
-              <div
-                key={chat.is_group ? `group-${chat.id}` : `user-${chat.id}`}
-                className={`flex items-center p-3 rounded-lg cursor-pointer hover:bg-muted/50 ${selectedChat?.id === chat.id ? "bg-muted" : ""
-                  }`}
-                onClick={() => handleChatSelect(chat)}
-              >
-                <Avatar className="h-12 w-12 mr-3">
-                  <AvatarImage src={chat.avatar || "/placeholder.svg"} />
-                  <AvatarFallback>
-                    {chat.is_group ? (
-                      <Users className="h-6 w-6" />
-                    ) : (
-                      chat.name
-                        ?.split(" ")
-                        .map((n) => n[0])
-                        .join("")
-                    )}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-medium truncate">
-                      {chat.name ||
-                        chat.participants
-                          ?.filter(p => p.id !== userId)
-                          .map(p => p.name)[0]}
-                    </h3>
-                    <span className="text-xs text-muted-foreground">
-                      {new Date(chat.latest_message?.created_at).toLocaleTimeString()}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <p className="text-sm text-muted-foreground truncate">
-                      {chat.latest_message?.content}
-                    </p>
-                    {chat.unread_count > 0 && (
-                      <Badge variant="default" className="ml-2 bg-primary">
-                        {chat.unread_count}
-                      </Badge>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </ScrollArea>
-      </div>
-
-      {/* Chat Area */}
-      <div className="flex-1 flex flex-col h-screen min-h-0">
-        {selectedChat ? (
-          <>
-            {/* Chat Header */}
-            <div className="p-4 border-b border-border bg-card">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center">
-                  <Avatar className="h-10 w-10 mr-3">
-                    <AvatarImage src={selectedChat.avatar || "/placeholder.svg"} />
-                    <AvatarFallback>
-                      {selectedChat.is_group ? (
-                        <Users className="h-5 w-5" />
-                      ) : (
-                        selectedChat.name
-                          ?.split(" ")
-                          .map((n) => n[0])
-                          .join("")
-                      )}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div>
-                    <h2 className="font-semibold">
-                      {selectedChat.name ??
-                        selectedChat.participants
-                          .filter(p => p.id !== userId)
-                          .map(p => p.name)[0]}
-                    </h2>
-                    <p className="text-sm text-muted-foreground">
-                      {selectedChat.is_group ?
-                        `Group • ${selectedChat.participants.length} members` :
-                        "Online"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <Button variant="ghost" size="icon">
-                    <Phone className="h-5 w-5" />
-                  </Button>
-                  <Button variant="ghost" size="icon">
-                    <Video className="h-5 w-5" />
-                  </Button>
-                  <Button variant="ghost" size="icon">
-                    <MoreVertical className="h-5 w-5" />
-                  </Button>
-                </div>
-              </div>
+    <main className="flex h-[100dvh] min-h-0 overflow-hidden bg-background">
+      <aside className={`w-full flex-col border-r bg-card md:flex md:w-80 md:flex-shrink-0 ${selectedChat ? "hidden" : "flex"}`} aria-label="Conversaciones">
+        <header className="border-b p-4">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <div><p className="text-sm text-muted-foreground">Mensajería privada</p><h1 className="text-xl font-semibold">NexoChat</h1></div>
+            <div className="flex gap-1">
+              <ThemeToggle />
+              <Button type="button" variant="ghost" size="icon" onClick={toggleSound} aria-pressed={soundEnabled} aria-label={soundEnabled ? "Silenciar sonido de notificaciones" : "Activar sonido de notificaciones"}>
+                {soundEnabled ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
+              </Button>
+              <Button type="button" variant="outline" size="icon" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }} aria-label="Crear grupo"><Users className="h-4 w-4" /></Button>
+              <Button type="button" variant="ghost" size="icon" onClick={() => setView("profile")} aria-label="Abrir perfil"><CircleUserRound className="h-5 w-5" /></Button>
             </div>
+          </div>
+          <label className="sr-only" htmlFor="chat-search">Buscar personas por nombre o correo</label>
+          <div className="relative"><Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input id="chat-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar personas" className="pl-9" autoComplete="off" /></div>
+          <p className="mt-2 text-xs text-muted-foreground">La búsqueda acepta nombre o correo. En resultados sólo se muestra el nombre, la foto y el estado.</p>
+        </header>
+        {!connected && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Sin conexión en tiempo real. Se actualizará al reconectar.</p>}
+        {search.trim() ? <div className="min-h-0 flex-1 overflow-y-auto p-2" aria-live="polite">
+          {searching && <p role="status" className="p-3 text-sm text-muted-foreground">Buscando…</p>}
+          {searchError && <div className="p-3"><p role="alert" className="text-sm">{searchError}</p><Button variant="link" onClick={() => setSearch(`${search} `)}>Reintentar búsqueda</Button></div>}
+          {!searching && !searchError && searchResults.length === 0 && <p className="p-3 text-sm text-muted-foreground">No encontramos personas con esa búsqueda.</p>}
+          <ul className="space-y-1">{searchResults.map((person) => <li key={person.id}><button type="button" className="flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => void selectPerson(person)}>
+            <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-11 w-11" fallback={person.name.slice(0, 1)} />
+            <span className="min-w-0 flex-1"><span className="block truncate font-medium">{person.name}</span><span className="block text-xs text-muted-foreground">{presenceText(isPersonOnline(person)) || "Estado no disponible"}</span></span>
+          </button></li>)}</ul>
+        </div> : <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {loadingChats && <p role="status" className="p-3 text-sm text-muted-foreground">Cargando conversaciones…</p>}
+          {chatsError && <div className="p-3"><p role="alert" className="text-sm">{chatsError}</p><Button variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar</Button></div>}
+          {!loadingChats && !chatsError && chats.length === 0 && <div className="p-5 text-center"><MessageCircle className="mx-auto mb-3 h-8 w-8 text-muted-foreground" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
+          <ul className="space-y-1">{chats.map((chat) => {
+            const other = chat.participants.find((person) => person.id !== userId);
+            const title = chat.name ?? other?.name ?? "Conversación";
+            return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted" : ""}`}>
+              <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <Users className="h-5 w-5" /> : title.slice(0, 1)} />
+              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other)))}</span></span>
+            </button></li>;
+          })}</ul>
+        </div>}
+      </aside>
 
-            {/* Messages */}
-            <ScrollArea className="flex-1 min-h-0 max-h-full">
-              <div className="p-4 space-y-4">
-                {messages.map((message) => (
-                  <div
-                    key={message.id}
-                    className={`flex ${message.user_id === userId ? "justify-end" : "justify-start"}`}
-                  >
-                    <div
-                      className={`max-w-xs lg:max-w-md px-4 py-2 rounded-lg ${message.user_id === userId ?
-                        "bg-primary text-primary-foreground" :
-                        "bg-muted text-muted-foreground"
-                        }`}
+      <section ref={messagesSectionRef} className={`min-w-0 flex-1 flex-col ${selectedChat ? "flex" : "hidden md:flex"}`} aria-label="Mensajes">
+        {sessionExpired && <div role="alert" className="border-b border-destructive/30 bg-destructive/5 p-3 text-sm">Tu sesión terminó. <button className="underline" onClick={onLogout}>Volver al inicio de sesión</button></div>}
+        {transferOffer && <div role="alert" className="border-b border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          <p><strong>{transferOffer.requestedBy.name}</strong> propuso transferirte la propiedad del grupo <strong>{transferOffer.groupName ?? "sin nombre"}</strong>. Los roles cambian sólo si aceptas.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button type="button" size="sm" disabled={transferBusy} onClick={() => void acceptTransferOffer()}>Aceptar transferencia</Button>
+            <Button type="button" size="sm" variant="outline" disabled={transferBusy} onClick={() => void declineTransferOffer()}>Rechazar transferencia</Button>
+          </div>
+        </div>}
+        {transferNotice && <p role="status" className="border-b bg-emerald-50 px-4 py-2 text-sm text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">{transferNotice}</p>}
+        {transferError && <div className="border-b bg-destructive/5 px-4 py-2 text-sm"><p role="alert">{transferError}</p>{userId && initialHydratedUserIdRef.current !== userId && <Button type="button" variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar sincronización</Button>}</div>}
+        {selectedChat ? <>
+          <header className="flex items-center justify-between gap-3 border-b bg-card px-3 py-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-3">
+              <Button type="button" variant="ghost" size="icon" className="md:hidden" onClick={() => setSelectedChat(null)} aria-label="Volver a conversaciones"><ArrowLeft className="h-5 w-5" /></Button>
+              <ProtectedAvatar scope={selectedChat.is_group ? "conversation" : "user"} resourceId={selectedChat.is_group ? selectedChat.id : selectedChat.participants.find((person) => person.id !== userId)?.id ?? selectedChat.id} avatarUrl={selectedChat.is_group ? selectedChat.avatar_url : selectedChat.participants.find((person) => person.id !== userId)?.avatar_url} className="h-10 w-10" fallback={selectedChat.is_group ? <Users className="h-5 w-5" /> : currentTitle.slice(0, 1)} />
+              <div className="min-w-0"><h2 className="truncate font-semibold">{currentTitle}</h2><p className="text-xs text-muted-foreground">{selectedChat.is_group ? `${selectedChat.participants.length} participantes` : presenceText(isPersonOnline(selectedChat.participants.find((person) => person.id !== userId))) || "Conversación privada"}{archived ? " · solo lectura" : ""}</p></div>
+            </div>
+            <div className="flex items-center gap-2">
+              <ThemeToggle />
+              {selectedChat.is_group && <Button type="button" variant="outline" size="sm" onClick={() => setGroupPanelOpen(true)}>Ver grupo</Button>}
+              {/* Acción independiente de «Salir del grupo»: sólo quita el chat de mi lista. */}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Eliminar conversación"
+                disabled={deleteBusy}
+                onClick={() => void handleDeleteConversation()}
+              >
+                <Trash2 className="h-5 w-5" aria-hidden="true" />
+              </Button>
+              <span className={`hidden text-xs sm:inline ${connected ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`} role="status">Tu conexión: {connected ? "Conectado" : "Desconectado"}</span>
+            </div>
+          </header>
+          {archived && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-sm text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Grupo archivado. Puedes consultar y descargar el historial, pero no enviar mensajes.</p>}
+          {readError && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-sm dark:bg-amber-950/40 dark:text-amber-200">{readError}</p>}
+          {deleteError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{deleteError}</p>}
+          {reactionError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{reactionError}</p>}
+          {pinError && <p role="alert" className="border-b bg-destructive/5 px-4 py-2 text-sm text-destructive">{pinError}</p>}
+          <div className="relative flex min-h-0 flex-1 flex-col">
+          {pinnedMessage && (
+            <div
+              role="status"
+              aria-label="Mensaje fijado"
+              className="flex items-center gap-2 border-b bg-muted/60 px-3 py-2 sm:px-5"
+            >
+              <Pin className="h-4 w-4 flex-shrink-0 text-primary" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => moveToMessage(pinnedMessage.id)}
+                aria-label={`Ir al mensaje fijado de ${pinnedAuthor}`}
+                className="min-w-0 flex-1 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+              >
+                <span className="block truncate text-xs font-semibold">Fijado · {pinnedAuthor}</span>
+                <span className="block truncate text-xs text-muted-foreground">{pinnedExcerpt}</span>
+              </button>
+              {canPin && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 flex-shrink-0"
+                  aria-label="Quitar mensaje fijado"
+                  disabled={pinBusy}
+                  onClick={() => void handlePin(pinnedMessage)}
+                >
+                  <PinOff className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              )}
+            </div>
+          )}
+          <ScrollArea ref={messagesScrollRef} className="min-h-0 flex-1">
+            <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col gap-3 p-4 sm:p-6" aria-live="polite" aria-relevant="additions text">
+              {loadingMessages && <p role="status" className="py-8 text-center text-sm text-muted-foreground">Cargando mensajes…</p>}
+              {messageError && <div className="rounded-lg border border-destructive/40 p-4 text-center"><p role="alert" className="text-sm">{messageError}</p><Button className="mt-3" variant="outline" onClick={() => void loadConversation(selectedChat)}>Reintentar</Button></div>}
+              {!loadingMessages && !messageError && messages.length === 0 && <p className="py-12 text-center text-sm text-muted-foreground">Todavía no hay mensajes. Puedes iniciar la conversación.</p>}
+              {!loadingMessages && !messageError && messages.length > 0 && (
+                <div className="flex flex-col items-center gap-1 py-1">
+                  {hasMoreHistory ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void loadEarlierMessages()}
+                      disabled={loadingEarlier}
+                      aria-label="Cargar mensajes anteriores"
                     >
-                      <p className="font-semibold mb-1 text-[12px] italic ">{message.user.name}</p>
-                      <p className="text-sm">{message.content}</p>
-                      <p
-                        className={`text-xs mt-1 ${message.user_id === userId ?
-                          "text-primary-foreground/70" :
-                          "text-muted-foreground"
-                          }`}
-                      >
-                        {new Date(message.created_at).toLocaleTimeString()}
-                      </p>
+                      {loadingEarlier ? "Cargando…" : "Cargar mensajes anteriores"}
+                    </Button>
+                  ) : (
+                    <p role="status" className="text-xs text-muted-foreground">No hay más mensajes</p>
+                  )}
+                  {historyError && <p role="alert" className="text-xs text-destructive">{historyError}</p>}
+                </div>
+              )}
+              {messages.map((message) => {
+                const own = message.user_id === userId;
+                const ownerName = message.user?.name ?? "participante";
+                const isPinned = pinnedMessageId === message.id;
+                const quoted = message.reply_to_message_id
+                  ? messages.find((candidate) => candidate.id === message.reply_to_message_id)
+                  : undefined;
+                // Fallback: el backend ya autoriza y entrega la cita aunque el original no esté en la página cargada.
+                const quotedAuthor = quoted?.user?.name ?? message.reply_to?.user?.name ?? "Participante";
+                const quotedText = quoted?.content ?? message.reply_to?.excerpt ?? "";
+                const quoteAvailable = Boolean(quoted || message.reply_to);
+                return <article id={`message-${message.id}`} key={message.id} className={`group flex ${own ? "justify-end" : "justify-start"}`}>
+                  <div
+                    onDoubleClick={(event) => handleBubbleDoubleClick(event, message)}
+                    className={`max-w-[88%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${own ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted text-foreground"}`}
+                  >
+                    {!own && <p className="mb-1 text-xs font-semibold">{message.user?.name ?? "Participante"}</p>}
+                    {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
+                      {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{quotedText}</span></> : <span>Mensaje citado no disponible</span>}
+                    </button>}
+                    {message.content && <p className="whitespace-pre-wrap break-words text-sm">{renderMessageContent(message.content, message.mentions, own)}</p>}
+                    {(() => {
+                      const mime = message.attachment?.mime_type ?? "";
+                      // El MIME manda: cubre mensajes antiguos guardados como `file` y audios subidos.
+                      const mediaKind = mime.startsWith("image/") ? "image"
+                        : mime.startsWith("video/") ? "video"
+                          : mime.startsWith("audio/") || message.type === "audio" ? "audio"
+                            : message.type !== "text" ? "file" : null;
+                      if (!mediaKind) return null;
+                      const label = mediaKind === "audio"
+                        ? `Nota de voz de ${message.user?.name ?? "participante"}`
+                        : mediaKind === "image"
+                          ? `Imagen de ${message.user?.name ?? "participante"}`
+                          : `Vídeo de ${message.user?.name ?? "participante"}`;
+
+                      // Imagen y vídeo se integran en la burbuja sin caja ni nombre;
+                      // sólo un botón discreto de descarga sobre el contenido.
+                      if (mediaKind === "image" || mediaKind === "video") {
+                        return (
+                          <div className="relative mt-2">
+                            <MediaAttachment messageId={message.id} kind={mediaKind} label={label} />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="icon"
+                              className="absolute bottom-2 right-2 h-8 w-8 rounded-full border-0 bg-black/55 text-white shadow-sm backdrop-blur hover:bg-black/75"
+                              aria-label={mediaKind === "image" ? "Descargar imagen" : "Descargar vídeo"}
+                              disabled={downloadingId === message.id}
+                              onClick={() => void downloadAttachment(message)}
+                            >
+                              <Download className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        );
+                      }
+
+                      const name = message.attachment?.name ?? (mediaKind === "audio" ? "Nota de voz" : "Archivo adjunto");
+                      const size = message.attachment ? <span className="ml-2 text-xs opacity-75">{formatBytes(message.attachment.size_bytes)}</span> : null;
+
+                      return (
+                        <div className="mt-2 space-y-2 rounded-md border border-current/20 p-2 text-sm">
+                          {mediaKind === "audio" && <AudioAttachment messageId={message.id} label={label} />}
+                          <div className="flex items-center gap-2">
+                            {mediaKind === "file" && <FilePlus2 className="h-4 w-4 flex-shrink-0" />}
+                            <span className="min-w-0 flex-1 truncate">{name}{size}</span>
+                            <Button type="button" variant="ghost" size="sm" disabled={downloadingId === message.id} onClick={() => void downloadAttachment(message)}>{downloadingId === message.id ? "Descargando…" : "Descargar"}</Button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <MessageReactionChips
+                      reactions={message.reactions ?? []}
+                      archived={archived}
+                      busy={reactionBusyIds.has(message.id)}
+                      onToggle={(emoji) => void handleReaction(message, emoji)}
+                    />
+                    <div className={`mt-2 flex items-center justify-between gap-4 text-[11px] ${own ? "text-primary-foreground/75" : "text-muted-foreground"}`}>
+                      <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+                      {!archived && <div className="flex items-center gap-1">
+                        <ReactionPicker
+                          ownerName={message.user?.name ?? "participante"}
+                          disabled={reactionBusyIds.has(message.id)}
+                          boundaryRef={messagesSectionRef}
+                          onOpenChange={setReactionPickerOpen}
+                          onSelect={(emoji) => void handleReaction(message, emoji)}
+                        />
+                        {canPin && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+                            aria-label={isPinned ? `Dejar de fijar mensaje de ${ownerName}` : `Fijar mensaje de ${ownerName}`}
+                            aria-pressed={isPinned}
+                            disabled={pinBusy}
+                            onClick={() => void handlePin(message)}
+                          >
+                            <Pin className="h-4 w-4" aria-hidden="true" />
+                            <span aria-hidden="true" className="hidden sm:inline">{isPinned ? "Dejar de fijar" : "Fijar"}</span>
+                          </Button>
+                        )}
+                        <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>Responder</Button>
+                      </div>}
                     </div>
                   </div>
-                ))}
-                <div ref={messagesEndRef} />
-              </div>
-            </ScrollArea>
-            {/* Message Input */}
-            <div className="p-4 border-t border-border bg-card">
-              <form onSubmit={handleSendMessage} className="flex items-center space-x-2">
-                <Input
-                  placeholder="Type a message..."
-                  value={newMessage}
-                  onChange={(e) => setNewMessage(e.target.value)}
-                  className="flex-1"
-                />
-                <Button type="submit" size="icon">
-                  <Send className="h-4 w-4" />
-                </Button>
-              </form>
+                </article>;
+              })}
+              <div id="messages-end" />
             </div>
-          </>
-        ) : (
-          <div className="flex-1 flex items-center justify-center">
-            <div className="text-center">
-              <MessageCircle className="h-16 w-16 text-muted-foreground mx-auto mb-4" />
-              <h3 className="text-lg font-medium">Select a chat to start messaging</h3>
-              <p className="text-muted-foreground">Choose from your existing conversations</p>
-            </div>
+          </ScrollArea>
+          {!atBottom && messages.length > 0 && (
+            <Button
+              type="button"
+              size="icon"
+              onClick={() => scrollMessagesToBottom("smooth")}
+              aria-label="Ir al último mensaje"
+              className="absolute bottom-3 right-3 z-20 h-11 w-11 rounded-full shadow-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            >
+              <ArrowDown className="h-5 w-5" />
+            </Button>
+          )}
           </div>
-        )}
-      </div>
-    </div>
-  )
+          {downloadingError && <p role="alert" className="border-t px-4 py-2 text-sm text-destructive">{downloadingError}</p>}
+          {archived ? <div className="border-t bg-card p-4"><p className="text-center text-sm text-muted-foreground">Este grupo está archivado. El historial y los archivos siguen disponibles en modo de lectura.</p></div> : <form onSubmit={handleSend} className="relative border-t bg-card p-3 sm:p-4">
+            {replyTo && <div className="mb-2 flex items-start justify-between gap-3 rounded-md border-l-2 border-primary bg-muted/50 p-2 text-sm"><div className="min-w-0"><p className="font-medium">Respondiendo a {replyTo.user?.name ?? "participante"}</p><p className="truncate text-muted-foreground">{replyTo.content || "Archivo adjunto"}</p></div><Button type="button" size="icon" variant="ghost" aria-label="Cancelar respuesta" onClick={() => setReplyTo(null)}><X className="h-4 w-4" /></Button></div>}
+            {selectedFile && <div className="mb-2 flex items-start gap-3 rounded-md border bg-muted/40 p-2 text-sm">
+              {selectedFile.type.startsWith("image/") && previewUrl ? (
+                <img src={previewUrl} alt={`Vista previa de ${selectedFile.name}`} className="h-20 w-20 flex-shrink-0 rounded-md object-cover" />
+              ) : selectedFile.type.startsWith("video/") && previewUrl ? (
+                <video src={previewUrl} controls preload="metadata" aria-label={`Vista previa de ${selectedFile.name}`} className="h-20 w-32 flex-shrink-0 rounded-md bg-black object-cover" />
+              ) : (
+                <FilePlus2 className="mt-1 h-4 w-4 flex-shrink-0" />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium">{selectedFile.name}</p>
+                <p className="text-xs text-muted-foreground">{formatBytes(selectedFile.size)}</p>
+              </div>
+              <Button type="button" variant="ghost" size="icon" aria-label="Quitar archivo adjunto" onClick={clearSelectedFile}><X className="h-4 w-4" /></Button>
+            </div>}
+            {composerError && <p role="alert" className="mb-2 text-sm text-destructive">{composerError}</p>}
+            {uploadProgress !== null && <p role="status" className="mb-2 text-sm">Subiendo archivo: {uploadProgress}%</p>}
+            <div className="flex items-end gap-2">
+              <div className="flex gap-1">
+                <input ref={fileInputRef} className="sr-only" type="file" accept={ATTACHMENT_ACCEPT} aria-label="Adjuntar archivo" onChange={chooseAttachment} />
+                <Button type="button" variant="ghost" size="icon" aria-label="Adjuntar un archivo" disabled={sending || Boolean(selectedFile)} onClick={() => fileInputRef.current?.click()}><ImagePlus className="h-5 w-5" /></Button>
+                <div className="relative" ref={emojiPanelRef}>
+                  <Button type="button" variant="ghost" aria-expanded={emojiOpen} aria-haspopup="dialog" aria-label="Insertar emoji" onClick={() => setEmojiOpen((open) => !open)}>😊</Button>
+                  {emojiOpen && <div role="dialog" aria-label="Selector de emojis" className="absolute bottom-12 left-0 z-30 grid w-52 grid-cols-4 gap-1 rounded-lg border bg-popover p-2 shadow-lg">
+                    {EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`Insertar emoji ${emoji}`} className="rounded p-2 text-xl hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
+                  </div>}
+                </div>
+                {/* La `key` remonta el grabador al cambiar de conversación: se
+                    detiene el micrófono y se libera la vista previa local. */}
+                <AudioRecorder key={selectedChat.id} disabled={sending} onSend={handleSendAudio} />
+              </div>
+              <div ref={mentionContainerRef} className="relative flex min-w-0 flex-1 items-end">
+                <label className="sr-only" htmlFor="message-composer">Escribe un mensaje</label>
+                <textarea
+                  ref={textAreaRef}
+                  id="message-composer"
+                  rows={1}
+                  maxLength={1000}
+                  value={composer}
+                  onChange={handleComposerChange}
+                  onKeyDown={handleComposerKeyDown}
+                  onPaste={handleComposerPaste}
+                  onSelect={(event) => updateMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)}
+                  onBlur={() => setMentionTrigger(null)}
+                  placeholder="Escribe un mensaje…"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-haspopup="listbox"
+                  aria-expanded={mentionListOpen}
+                  aria-controls={mentionListOpen ? "mention-listbox" : undefined}
+                  aria-activedescendant={mentionListOpen ? `mention-option-${mentionCandidates[activeMentionIndex]?.id}` : undefined}
+                  className="max-h-40 min-h-10 w-full flex-1 resize-none overflow-y-hidden rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+                {mentionListOpen && (
+                  <div
+                    id="mention-listbox"
+                    role="listbox"
+                    aria-label="Menciones"
+                    className="absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto rounded-lg border bg-popover p-1 shadow-lg"
+                  >
+                    {mentionCandidates.map((person, index) => (
+                      <button
+                        key={person.id}
+                        type="button"
+                        role="option"
+                        id={`mention-option-${person.id}`}
+                        aria-label={`Mencionar a ${person.name}`}
+                        aria-selected={index === activeMentionIndex}
+                        tabIndex={-1}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectMention(person)}
+                        className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${index === activeMentionIndex ? "bg-muted" : ""}`}
+                      >
+                        <ProtectedAvatar
+                          scope="user"
+                          resourceId={person.id}
+                          avatarUrl={person.avatar_url}
+                          className="h-7 w-7"
+                          fallback={person.name.slice(0, 1)}
+                        />
+                        <span className="truncate">{person.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <Button type="submit" size="icon" aria-label="Enviar mensaje" disabled={sending || (!composer.trim() && !selectedFile)}><Send className="h-4 w-4" /></Button>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">Enter envía · Alt+Enter (o Shift+Enter) salta de línea · Tab confirma menciones. Puedes grabar una nota de voz de hasta 2 minutos. Un archivo por mensaje · máximo 25 MiB · JPEG, PNG, WebP, MP4, WebM, MP3, OGG, WAV, PDF, TXT, CSV, DOCX, XLSX o PPTX.</p>
+          </form>}
+        </> : <div className="hidden flex-1 flex-col items-center justify-center p-8 text-center md:flex"><MessageCircle className="mb-4 h-12 w-12 text-muted-foreground" /><h2 className="text-lg font-semibold">Tus conversaciones, en privado</h2><p className="mt-2 max-w-sm text-sm text-muted-foreground">Selecciona un chat o busca a una persona para comenzar.</p></div>}
+      </section>
+
+      {groupPanelOpen && selectedChat?.is_group && userId !== undefined && <GroupProfilePanel chat={selectedChat} userId={userId} refreshKey={transferVersion} onClose={() => setGroupPanelOpen(false)} onUpdated={(updated) => {
+        // El perfil grupal no trae unread_count/latest_message; fusionar evita perderlos.
+        applyPendingTransferProfile(updated);
+        setSelectedChat((current) => current?.id === updated.id ? mergeGroupProfile(current, updated) : current);
+        setChats((previous) => previous.map((chat) => chat.id === updated.id ? mergeGroupProfile(chat, updated) : chat));
+      }} onArchived={() => { void loadChats(); }} onLeft={() => { setGroupPanelOpen(false); setSelectedChat(null); void loadChats(); }} />}
+
+      {newGroupOpen && <div role="dialog" aria-modal="true" aria-labelledby="new-group-title" className="fixed inset-0 z-50 overflow-y-auto bg-background/95 p-3 backdrop-blur-sm sm:p-8">
+        <form onSubmit={createGroup} className="mx-auto my-6 w-full max-w-xl rounded-xl border bg-card p-5 shadow-xl sm:p-7">
+          <header className="mb-5 flex items-start justify-between gap-4 border-b pb-4"><div><p className="text-sm text-muted-foreground">Conversación compartida</p><h2 id="new-group-title" className="text-xl font-semibold">Crear un grupo</h2></div><Button type="button" variant="ghost" size="icon" aria-label="Cerrar creación de grupo" onClick={() => setNewGroupOpen(false)}><X className="h-5 w-5" /></Button></header>
+          {groupCreateError && <p role="alert" className="mb-4 rounded-md border border-destructive/40 p-3 text-sm">{groupCreateError}</p>}
+          <div className="space-y-2"><Label htmlFor="new-group-name">Nombre del grupo</Label><Input ref={groupNameInputRef} id="new-group-name" value={groupName} onChange={(event) => setGroupName(event.target.value)} required /></div>
+          <div className="mt-4 space-y-2"><Label htmlFor="new-group-search">Agregar personas por nombre o correo</Label><Input id="new-group-search" value={groupQuery} onChange={(event) => setGroupQuery(event.target.value)} autoComplete="off" placeholder="Buscar personas" /></div>
+          <p className="mt-2 text-xs text-muted-foreground">Seleccionadas: {groupSelection.length} de 99 disponibles para agregar. Tú formas parte del límite de 100.</p>
+          <ul className="mt-3 max-h-64 divide-y overflow-y-auto rounded-lg border" aria-label="Resultados de búsqueda">
+            {groupResults.filter((person) => person.id !== userId).map((person) => <li key={person.id} className="flex items-center gap-3 p-2">
+              <input id={`new-group-user-${person.id}`} type="checkbox" checked={selectedIds.has(person.id)} disabled={!selectedIds.has(person.id) && groupSelection.length >= 99} onChange={() => toggleGroupSelection(person.id)} className="h-4 w-4 accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2" />
+              <label htmlFor={`new-group-user-${person.id}`} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"><ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-8 w-8" fallback={person.name.slice(0, 1)} /><span className="truncate">{person.name}{presenceText(isPersonOnline(person)) ? <span className="ml-2 text-xs text-muted-foreground">{presenceText(isPersonOnline(person))}</span> : null}</span></label>
+            </li>)}
+            {groupQuery && groupResults.length === 0 && <li className="p-3 text-sm text-muted-foreground">Sin resultados por ahora.</li>}
+          </ul>
+          <footer className="mt-5 flex flex-wrap justify-end gap-2"><Button type="button" variant="ghost" onClick={() => setNewGroupOpen(false)}>Cancelar</Button><Button type="submit" disabled={groupCreating || groupSelection.length === 0}>{groupCreating ? "Creando…" : `Crear grupo (${groupSelection.length + 1})`}</Button></footer>
+        </form>
+      </div>}
+    </main>
+  );
 }

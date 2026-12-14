@@ -1,0 +1,350 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { http, HttpResponse } from "msw";
+import { server } from "@/tests/msw";
+import { deleteConversation, fetchChats, fetchGroupProfile, fetchMessages, pinMessage, searchUsers, sendMessage, unpinMessage, uploadGroupAvatar, uploadMessageAttachment } from "@/services/chats";
+import { addMessageReaction, removeMessageReaction } from "@/services/chats";
+import { uploadProfileAvatar } from "@/services/profile";
+import api from "@/services/network";
+
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+afterEach(() => {
+  server.resetHandlers();
+  vi.restoreAllMocks();
+});
+afterAll(() => server.close());
+
+describe("servicios de chats", () => {
+  it("limita los resultados de búsqueda a campos permitidos incluso si la respuesta incluye datos privados", async () => {
+    server.use(http.get("http://localhost:8000/api/users/search", ({ request }) => {
+      const url = new URL(request.url);
+      expect(url.searchParams.get("query")).toBe("ana@example.test");
+      return HttpResponse.json([{
+        id: 8,
+        name: "Ana Prueba",
+        avatar_url: null,
+        is_online: true,
+        email: "ana@example.test",
+        phone: "+100000000",
+      }]);
+    }));
+
+    const results = await searchUsers("ana@example.test");
+
+    expect(results).toEqual([{ id: 8, name: "Ana Prueba", avatar_url: null, is_online: true }]);
+    expect(JSON.stringify(results)).not.toContain("email");
+    expect(JSON.stringify(results)).not.toContain("phone");
+  });
+
+  it("elimina correo, teléfono y paths de adjuntos de conversaciones y participantes", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations", () => HttpResponse.json([{
+      id: 3,
+      name: null,
+      is_group: false,
+      avatar_url: null,
+      created_by: 1,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      unread_count: 0,
+      pivot: { user_id: 1, conversation_id: 3, last_read_at: null },
+      participants: [{ id: 8, name: "Ana", avatar_url: null, is_online: true, email: "ana@example.test", phone: "+100000000" }],
+      latest_message: {
+        id: 4,
+        conversation_id: 3,
+        user_id: 8,
+        content: "Hola",
+        type: "file",
+        file_path: "/private/local/path",
+        created_at: "2026-01-01T00:00:00Z",
+        reactions: [{ emoji: "👍", count: 2, reacted_by_me: true, user_id: 9, name: "Tercero" }],
+      },
+    }])));
+
+    const chats = await fetchChats();
+    const serialized = JSON.stringify(chats);
+
+    expect(serialized).not.toContain("ana@example.test");
+    expect(serialized).not.toContain("+100000000");
+    expect(serialized).not.toContain("/private/local/path");
+    expect(serialized).not.toContain("Tercero");
+    expect(chats[0].latest_message?.reactions).toEqual([{ emoji: "👍", count: 2, reacted_by_me: true }]);
+    expect(chats[0].participants[0]).toEqual({ id: 8, name: "Ana", avatar_url: null, is_online: true, role: undefined, pivot: undefined });
+  });
+
+  it("consume las respuestas reales de carga de avatar personal y grupal", async () => {
+    const post = vi.spyOn(api, "post")
+      .mockResolvedValueOnce({ data: { message: "Foto personal actualizada.", avatar_url: "/api/users/2/avatar" } } as never)
+      .mockResolvedValueOnce({ data: { message: "Foto grupal actualizada.", avatar_url: "/api/conversations/25/avatar" } } as never);
+    const photo = new File(["imagen"], "avatar.png", { type: "image/png" });
+
+    await expect(uploadProfileAvatar(photo)).resolves.toEqual({ avatar_url: "/api/users/2/avatar" });
+    await expect(uploadGroupAvatar(25, photo)).resolves.toEqual({ avatar_url: "/api/conversations/25/avatar" });
+    expect(post).toHaveBeenNthCalledWith(1, "/api/profile/avatar", expect.any(FormData), expect.any(Object));
+    expect(post).toHaveBeenNthCalledWith(2, "/api/conversations/25/avatar", expect.any(FormData), expect.any(Object));
+  });
+
+  it("mapea el perfil grupal con su shape propio, sin inventar campos de la lista de chats", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25", () => HttpResponse.json({
+      id: 25,
+      name: "Equipo",
+      is_group: true,
+      avatar_url: "/api/conversations/25/avatar",
+      created_by: 1,
+      archived_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-02T00:00:00Z",
+      pending_transfer: { id: 9, requested_by_id: 1, target_id: 3, created_at: "2026-01-02T00:00:00Z" },
+      participants: [{ id: 1, name: "Creadora", avatar_url: null, is_online: true, role: "creator" }],
+    })));
+
+    const profile = await fetchGroupProfile(25);
+
+    expect(profile).toMatchObject({
+      id: 25,
+      name: "Equipo",
+      created_by: 1,
+      pending_transfer: { id: 9, requested_by_id: 1, target_id: 3 },
+      participants: [{ id: 1, name: "Creadora", role: "creator" }],
+    });
+    expect(profile).not.toHaveProperty("unread_count");
+    expect(profile).not.toHaveProperty("latest_message");
+    expect(profile).not.toHaveProperty("pivot");
+  });
+
+  it("conserva reply_to autorizado en el mapper aunque el mensaje citado no se haya cargado", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", () => HttpResponse.json([{
+      id: 70,
+      conversation_id: 25,
+      user_id: 3,
+      content: "Mi respuesta",
+      type: "text",
+      created_at: "2026-01-03T00:00:00Z",
+      user: { id: 3, name: "Miembro", avatar_url: null },
+      reply_to_message_id: 4,
+      reply_to: {
+        id: 4,
+        user_id: 1,
+        user: { id: 1, name: "Creadora", avatar_url: null },
+        excerpt: "Texto anterior fuera de la página",
+      },
+    }])));
+
+    const messages = await fetchMessages(25);
+
+    expect(messages[0].reply_to).toEqual({
+      id: 4,
+      user_id: 1,
+      user: { id: 1, name: "Creadora", avatar_url: null },
+      excerpt: "Texto anterior fuera de la página",
+    });
+  });
+
+  it("pide mensajes anteriores con before_id/limit y mantiene la carga por defecto", async () => {
+    const urls: URL[] = [];
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", ({ request }) => {
+      urls.push(new URL(request.url));
+      return HttpResponse.json([]);
+    }));
+
+    await fetchMessages(25);
+    await fetchMessages(25, { beforeId: 40, limit: 20 });
+
+    expect(urls[0].searchParams.get("before_id")).toBeNull();
+    expect(urls[0].searchParams.get("limit")).toBeNull();
+    expect(urls[1].searchParams.get("before_id")).toBe("40");
+    expect(urls[1].searchParams.get("limit")).toBe("20");
+  });
+
+  it("normaliza reactions en los mensajes, conserva emojis libres y descarta identidades ajenas", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", () => HttpResponse.json([{
+      id: 71,
+      conversation_id: 25,
+      user_id: 3,
+      content: "Con reacciones",
+      type: "text",
+      created_at: "2026-01-03T00:00:00Z",
+      user: { id: 3, name: "Miembro", avatar_url: null },
+      reactions: [
+        { emoji: "🙏", count: 1, reacted_by_me: false },
+        { emoji: "👍", count: 2, reacted_by_me: true, user_id: 9, name: "Tercero" },
+        { emoji: "🚀", count: 8, reacted_by_me: true },
+        { emoji: "hola", count: 3, reacted_by_me: true },
+      ],
+    }])));
+
+    const messages = await fetchMessages(25);
+
+    expect(messages[0].reactions).toEqual([
+      { emoji: "👍", count: 2, reacted_by_me: true },
+      { emoji: "🙏", count: 1, reacted_by_me: false },
+      { emoji: "🚀", count: 8, reacted_by_me: true },
+    ]);
+    expect(JSON.stringify(messages[0].reactions)).not.toContain("Tercero");
+  });
+
+  it("usa PUT y DELETE para crear/reemplazar y quitar la reacción, mapeando la respuesta", async () => {
+    server.use(
+      http.put("http://localhost:8000/api/messages/12/reaction", async ({ request }) => {
+        expect(await request.json()).toEqual({ emoji: "❤️" });
+        return HttpResponse.json({
+          message_id: 12,
+          reactions: [
+            { emoji: "👍", count: 2, reacted_by_me: false },
+            { emoji: "❤️", count: 1, reacted_by_me: true },
+          ],
+        });
+      }),
+      http.delete("http://localhost:8000/api/messages/12/reaction", () => HttpResponse.json({
+        message_id: 12,
+        reactions: [{ emoji: "👍", count: 2, reacted_by_me: false }],
+      })),
+    );
+
+    await expect(addMessageReaction(12, "❤️")).resolves.toEqual({
+      message_id: 12,
+      reactions: [
+        { emoji: "👍", count: 2, reacted_by_me: false },
+        { emoji: "❤️", count: 1, reacted_by_me: true },
+      ],
+    });
+    await expect(removeMessageReaction(12)).resolves.toEqual({
+      message_id: 12,
+      reactions: [{ emoji: "👍", count: 2, reacted_by_me: false }],
+    });
+  });
+
+  it("normaliza menciones a {id,name}, las deduplica y las envía en JSON y multipart", async () => {
+    const response = {
+      id: 80,
+      conversation_id: 25,
+      user_id: 1,
+      content: "Hola @Ana",
+      type: "text",
+      created_at: "2026-01-04T00:00:00Z",
+      user: { id: 1, name: "Cuenta", avatar_url: null },
+      mentions: [
+        { id: 8, name: "Ana", email: "ana@example.test" },
+        { id: 8, name: "Ana repetida" },
+        { id: 0, name: "Inválida" },
+        { id: 9, name: " " },
+      ],
+    };
+    const post = vi.spyOn(api, "post")
+      .mockResolvedValueOnce({ data: response } as never)
+      .mockResolvedValueOnce({ data: response } as never);
+
+    const sent = await sendMessage(25, { content: "Hola @Ana", type: "text", mentions: [8] });
+    expect(post).toHaveBeenNthCalledWith(1, "/api/conversations/25/messages", {
+      content: "Hola @Ana",
+      type: "text",
+      mentions: [8],
+    });
+    expect(sent.mentions).toEqual([{ id: 8, name: "Ana" }]);
+    expect(JSON.stringify(sent.mentions)).not.toContain("email");
+
+    const file = new File(["texto"], "nota.txt", { type: "text/plain" });
+    const uploaded = await uploadMessageAttachment(25, file, "Hola", undefined, undefined, [8, 9, 8]);
+    const uploadCall = post.mock.calls[1] as unknown as [string, FormData];
+    const form = uploadCall[1];
+    expect(form.getAll("mentions[]")).toEqual(["8", "9"]);
+    expect(uploaded.mentions).toEqual([{ id: 8, name: "Ana" }]);
+  });
+
+  it("fija y quita el mensaje con PUT/DELETE y normaliza la respuesta", async () => {
+    const pinnedPayload = {
+      id: 71,
+      conversation_id: 25,
+      user_id: 3,
+      content: "Mensaje fijado",
+      type: "text",
+      created_at: "2026-01-03T00:00:00Z",
+      user: { id: 3, name: "Miembro", avatar_url: null, email: "miembro@example.test" },
+      // Campos fuera de contrato que no deben llegar a la UI.
+      file_path: "/private/local/path",
+      reactions: [{ emoji: "👍", count: 1, reacted_by_me: false, user_id: 9, name: "Tercero" }],
+    };
+    const requests: Array<{ method: string; body: unknown }> = [];
+    server.use(
+      http.put("http://localhost:8000/api/conversations/25/pin", async ({ request }) => {
+        requests.push({ method: "PUT", body: await request.json() });
+        return HttpResponse.json({ pinned: pinnedPayload });
+      }),
+      http.delete("http://localhost:8000/api/conversations/25/pin", () => {
+        requests.push({ method: "DELETE", body: null });
+        return HttpResponse.json({ pinned: null });
+      }),
+    );
+
+    const result = await pinMessage(25, 71);
+
+    expect(requests[0]).toEqual({ method: "PUT", body: { message_id: 71 } });
+    expect(result.pinned).toMatchObject({
+      id: 71,
+      conversation_id: 25,
+      content: "Mensaje fijado",
+      user: { id: 3, name: "Miembro" },
+      reactions: [{ emoji: "👍", count: 1, reacted_by_me: false }],
+    });
+    const serialized = JSON.stringify(result.pinned);
+    expect(serialized).not.toContain("miembro@example.test");
+    expect(serialized).not.toContain("Tercero");
+    expect(serialized).not.toContain("/private/local/path");
+
+    await expect(unpinMessage(25)).resolves.toEqual({ pinned: null });
+    expect(requests[1]).toEqual({ method: "DELETE", body: null });
+  });
+
+  it("incluye pinned_message normalizado en la lista y null cuando no hay fijado", async () => {
+    const base = {
+      name: null,
+      is_group: false,
+      avatar_url: null,
+      created_by: 1,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      unread_count: 0,
+      pivot: { user_id: 1, conversation_id: 3, last_read_at: null },
+      participants: [],
+      latest_message: null,
+    };
+    server.use(http.get("http://localhost:8000/api/conversations", () => HttpResponse.json([
+      {
+        ...base,
+        id: 3,
+        pinned_message: {
+          id: 71,
+          conversation_id: 3,
+          user_id: 8,
+          content: "Fijado en la lista",
+          type: "text",
+          created_at: "2026-01-03T00:00:00Z",
+          user: { id: 8, name: "Ana", avatar_url: null, phone: "+100000000" },
+          file_path: "/private/local/path",
+        },
+      },
+      { ...base, id: 4, pinned_message: null },
+    ])));
+
+    const chats = await fetchChats();
+
+    expect(chats[0].pinned_message).toMatchObject({
+      id: 71,
+      conversation_id: 3,
+      content: "Fijado en la lista",
+      user: { id: 8, name: "Ana" },
+    });
+    expect(JSON.stringify(chats[0].pinned_message)).not.toContain("+100000000");
+    expect(JSON.stringify(chats[0].pinned_message)).not.toContain("/private/local/path");
+    expect(chats[1].pinned_message).toBeNull();
+  });
+
+  it("elimina la conversación con DELETE sin cuerpo y acepta el 204", async () => {
+    const requests: Array<{ method: string; body: string }> = [];
+    server.use(http.delete("http://localhost:8000/api/conversations/25", async ({ request }) => {
+      requests.push({ method: request.method, body: await request.text() });
+      return new HttpResponse(null, { status: 204 });
+    }));
+
+    await expect(deleteConversation(25)).resolves.toBeUndefined();
+    expect(requests).toEqual([{ method: "DELETE", body: "" }]);
+  });
+});

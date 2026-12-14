@@ -1,0 +1,12 @@
+node_modules
+.next
+out
+.git
+.gitignore
+.env
+.env.*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tsbuildinfo
+Dockerfile

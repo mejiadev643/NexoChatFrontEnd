@@ -1,45 +1,48 @@
-import { useStore } from "@/hooks/store"
-import api from "./network"
+import api from "./network";
+
+/**
+ * Inicializa las cookies de sesión y CSRF.
+ * Debe llamarse antes del primer POST, PUT o DELETE.
+ */
+export async function csrf() {
+  await api.get("/sanctum/csrf-cookie");
+}
+
+/**
+ * Inicia sesión. El backend responde con el usuario y establece la cookie
+ * httpOnly; el frontend no recibe ni guarda ningún token.
+ */
 export async function login(email: string, password: string) {
-    try {
-        //no mandar cookies, solo el body
-        const response = await api.post(
-            `/api/login`,
-            { email, password }
-        )
-        return response
-    } catch (error) {
+  await csrf();
+  return api.post("/api/login", { email, password });
+}
 
-        console.error('Login failed:', error)
-        throw new Error('Invalid credentials')
+/**
+ * Crea la cuenta e inicia sesión mediante la cookie httpOnly que entrega Laravel.
+ */
+export async function register(
+  name: string,
+  email: string,
+  password: string,
+  passwordConfirmation: string,
+) {
+  await csrf();
+  return api.post("/api/register", {
+    name,
+    email,
+    password,
+    password_confirmation: passwordConfirmation,
+  });
+}
 
-    }
+export async function logout() {
+  return api.post("/api/logout");
 }
 
 export async function ping() {
-    try {
-        const response = await api.get(`/api/ping`,{
-            headers: {
-                Authorization: `Bearer ${useStore.getState().token}`,
-            },  
-        })
-        return response
-    } catch (error) {
-        console.error('Ping failed:', error)
-        throw new Error('Ping failed')
-    }
+  return api.get("/api/ping");
 }
 
 export async function getUser() {
-    try {
-        const response = await api.get(`/api/profile`,{
-            headers: {
-                Authorization: `Bearer ${   useStore.getState().token}`,
-            },  
-        })
-        return response
-    } catch (error) {
-        console.error('Get user failed:', error)
-        throw new Error('Get user failed')
-    }
+  return api.get("/api/profile");
 }

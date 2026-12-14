@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
+import { ThemeProvider } from "@/components/theme-provider";
 import "./globals.css";
-import HydrationWrapper from "@/components/hydration-wrapper";
 
 export const metadata: Metadata = {
-  title: "Nexo Chat",
-  description: "A real-time chat application",
+  title: "NexoChat",
+  description: "Chat interno seguro para conversaciones privadas",
 };
 
 export default function RootLayout({
@@ -13,11 +13,13 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    // suppressHydrationWarning evita el desajuste que next-themes provoca al
+    // escribir la clase `dark` en <html> antes de hidratar.
+    <html lang="es" suppressHydrationWarning>
       <body className="antialiased">
-        <HydrationWrapper>
+        <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
           {children}
-        </HydrationWrapper>
+        </ThemeProvider>
       </body>
     </html>
   );
