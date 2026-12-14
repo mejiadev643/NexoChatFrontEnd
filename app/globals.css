@@ -3,76 +3,79 @@
 
 @custom-variant dark (&:is(.dark *));
 
+
 :root {
-  /* Updated color tokens to match messaging app design brief */
-  --background: #f9fafb;
-  --foreground: #374151;
-  --card: #ffffff;
-  --card-foreground: #4b5563;
-  --popover: #ffffff;
-  --popover-foreground: #374151;
-  --primary: #0e7490;
-  --primary-foreground: #ffffff;
-  --secondary: #d97706;
+  /* Paleta clara «neblina»: verde-gris suave, menos contraste y menos saturación
+     que la anterior (blanco puro + cian/ámbar intensos). */
+  --background: #f2f4f3;
+  --foreground: #2e3532;
+  --card: #fafcfb;
+  --card-foreground: #2e3532;
+  --popover: #fafcfb;
+  --popover-foreground: #2e3532;
+  --primary: #2f6b60;
+  --primary-foreground: #f5fbf8;
+  --secondary: #4f6b72;
   --secondary-foreground: #ffffff;
-  --muted: #fefce8;
-  --muted-foreground: #374151;
-  --accent: #d97706;
+  --muted: #e7edea;
+  --muted-foreground: #5a6660;
+  --accent: #55725c;
   --accent-foreground: #ffffff;
-  --destructive: #ef4444;
+  --destructive: #b2554d;
   --destructive-foreground: #ffffff;
-  --border: #e5e7eb;
-  --input: #f9fafb;
-  --ring: rgba(14, 116, 144, 0.3);
-  --chart-1: #0891b2;
-  --chart-2: #d97706;
-  --chart-3: #4b5563;
-  --chart-4: #fefce8;
-  --chart-5: #ffffff;
+  --border: #dbe3df;
+  --input: #f7faf8;
+  --ring: rgba(47, 107, 96, 0.32);
+  --chart-1: #2f6b60;
+  --chart-2: #6e8b74;
+  --chart-3: #4f6b72;
+  --chart-4: #dbe3df;
+  --chart-5: #fafcfb;
   --radius: 0.5rem;
-  --sidebar: #ffffff;
-  --sidebar-foreground: #4b5563;
-  --sidebar-primary: #0e7490;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #d97706;
+  --sidebar: #eaf0ed;
+  --sidebar-foreground: #2e3532;
+  --sidebar-primary: #2f6b60;
+  --sidebar-primary-foreground: #f5fbf8;
+  --sidebar-accent: #55725c;
   --sidebar-accent-foreground: #ffffff;
-  --sidebar-border: #e5e7eb;
-  --sidebar-ring: rgba(14, 116, 144, 0.5);
+  --sidebar-border: #dbe3df;
+  --sidebar-ring: rgba(47, 107, 96, 0.4);
 }
 
 .dark {
-  --background: #1f2937;
-  --foreground: #f9fafb;
-  --card: #374151;
-  --card-foreground: #f9fafb;
-  --popover: #374151;
-  --popover-foreground: #f9fafb;
-  --primary: #22d3ee;
-  --primary-foreground: #083344;
-  --secondary: #d97706;
-  --secondary-foreground: #ffffff;
-  --muted: #4b5563;
-  --muted-foreground: #d1d5db;
-  --accent: #d97706;
-  --accent-foreground: #ffffff;
-  --destructive: #ef4444;
-  --destructive-foreground: #ffffff;
-  --border: #4b5563;
-  --input: #374151;
-  --ring: rgba(34, 211, 238, 0.4);
-  --chart-1: #0891b2;
-  --chart-2: #d97706;
-  --chart-3: #f9fafb;
-  --chart-4: #4b5563;
-  --chart-5: #374151;
-  --sidebar: #374151;
-  --sidebar-foreground: #f9fafb;
-  --sidebar-primary: #22d3ee;
-  --sidebar-primary-foreground: #083344;
-  --sidebar-accent: #d97706;
-  --sidebar-accent-foreground: #ffffff;
-  --sidebar-border: #4b5563;
-  --sidebar-ring: rgba(34, 211, 238, 0.5);
+  /* Oscuro «musgo profundo»: mismo eje verde-gris, sin el cian eléctrico. */
+  --background: #151a18;
+  --foreground: #e6ece8;
+  --card: #1d2421;
+  --card-foreground: #e6ece8;
+  --popover: #1d2421;
+  --popover-foreground: #e6ece8;
+  --primary: #7fb8a8;
+  --primary-foreground: #0f1f1a;
+  --secondary: #9db0a8;
+  --secondary-foreground: #121c18;
+  --muted: #27302c;
+  --muted-foreground: #b8c4bd;
+  --accent: #c2a878;
+  --accent-foreground: #221b10;
+  --destructive: #c9736b;
+  --destructive-foreground: #1c0f0e;
+  --border: #323d38;
+  --input: #1d2421;
+  --ring: rgba(127, 184, 168, 0.45);
+  --chart-1: #7fb8a8;
+  --chart-2: #c2a878;
+  --chart-3: #9db0a8;
+  --chart-4: #323d38;
+  --chart-5: #1d2421;
+  --sidebar: #1a201d;
+  --sidebar-foreground: #e6ece8;
+  --sidebar-primary: #7fb8a8;
+  --sidebar-primary-foreground: #0f1f1a;
+  --sidebar-accent: #c2a878;
+  --sidebar-accent-foreground: #221b10;
+  --sidebar-border: #323d38;
+  --sidebar-ring: rgba(127, 184, 168, 0.5);
 }
 
 @theme inline {
