@@ -2,7 +2,7 @@
 
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, CircleUserRound, Download, FilePlus2, ImagePlus, MessageCircle, Pin, PinOff, Search, Send, Trash2, Users, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, CircleUserRound, Download, FilePlus2, ImagePlus, MessageCircle, Pin, PinOff, Search, Send, Sticker as StickerIcon, Trash2, Users, Volume2, VolumeX, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,6 +16,7 @@ import { normalizeLinkPreview } from "@/lib/link-preview";
 import { renderMessageContent } from "@/lib/message-content";
 import { applyReactionEvent, toggleReactionOptimistically } from "@/lib/reactions";
 import { ATTACHMENT_ACCEPT, validateAttachment, withDerivedAttachmentName } from "@/lib/uploads";
+import { stickerErrorMessage } from "@/lib/stickers";
 import {
   acceptOwnershipTransfer,
   addMessageReaction,
@@ -35,6 +36,7 @@ import {
   unpinMessage,
   uploadMessageAttachment,
 } from "@/services/chats";
+import { fetchStickers, type Sticker, type StickerLibrary } from "@/services/stickers";
 import AudioAttachment from "./audio-attachment";
 import MediaAttachment from "./media-attachment";
 import AudioRecorder from "./audio-recorder";
@@ -42,6 +44,9 @@ import GroupProfilePanel from "./group-profile-panel";
 import LinkPreviewCard from "./link-preview-card";
 import { MessageReactionChips, ReactionPicker } from "./message-reactions";
 import ProfileView from "./profile-view";
+import StickerCreateDialog from "./sticker-create-dialog";
+import StickerMessage from "./sticker-message";
+import StickerPanel from "./sticker-panel";
 import { ThemeToggle } from "./theme-toggle";
 import ProtectedAvatar from "./protected-avatar";
 import {
@@ -247,6 +252,12 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [stickerPanelOpen, setStickerPanelOpen] = useState(false);
+  const [stickerCreateOpen, setStickerCreateOpen] = useState(false);
+  const [stickerLibrary, setStickerLibrary] = useState<StickerLibrary | null>(null);
+  const [stickerLibraryLoading, setStickerLibraryLoading] = useState(false);
+  const [stickerLibraryError, setStickerLibraryError] = useState<string | null>(null);
+  const [stickerNotice, setStickerNotice] = useState<string | null>(null);
   const [selectedMentions, setSelectedMentions] = useState<MessageMention[]>([]);
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
@@ -296,6 +307,9 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const groupNameInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const emojiPanelRef = useRef<HTMLDivElement>(null);
+  const stickerPanelRef = useRef<HTMLDivElement>(null);
+  const stickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const stickerLibraryRequestRef = useRef(0);
   const mentionContainerRef = useRef<HTMLDivElement>(null);
   const searchRequestRef = useRef(0);
   const chatsRequestSequenceRef = useRef(0);
@@ -422,6 +436,50 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (fileInputRef.current) fileInputRef.current.value = "";
   }, []);
 
+  const handleSessionExpired = useCallback(() => {
+    setSessionExpired(true);
+  }, []);
+
+  // Biblioteca de stickers (favoritos y colecciones). Cada petición tiene
+  // secuencia para descartar respuestas viejas si se recarga varias veces.
+  const loadStickerLibrary = useCallback(async () => {
+    const requestId = ++stickerLibraryRequestRef.current;
+    setStickerLibraryLoading(true);
+    setStickerLibraryError(null);
+    try {
+      const library = await fetchStickers();
+      if (stickerLibraryRequestRef.current !== requestId) return;
+      setStickerLibrary(library);
+      setSessionExpired(false);
+    } catch (requestError) {
+      if (stickerLibraryRequestRef.current !== requestId) return;
+      if ((requestError as { response?: { status?: number } })?.response?.status === 401) {
+        setSessionExpired(true);
+      }
+      setStickerLibraryError(stickerErrorMessage(
+        requestError,
+        "No se pudieron cargar los stickers. Inténtalo de nuevo.",
+      ));
+    } finally {
+      if (stickerLibraryRequestRef.current === requestId) {
+        setStickerLibraryLoading(false);
+      }
+    }
+  }, []);
+
+  const closeStickerPanel = useCallback((restoreFocus = false) => {
+    setStickerPanelOpen(false);
+    if (restoreFocus) stickerTriggerRef.current?.focus();
+  }, []);
+
+  const handleCloseStickerPanel = useCallback(() => closeStickerPanel(true), [closeStickerPanel]);
+  const closeStickerCreate = useCallback(() => setStickerCreateOpen(false), []);
+
+  const handleStickerCreated = useCallback(async () => {
+    setStickerNotice("Sticker creado y guardado.");
+    await loadStickerLibrary();
+  }, [loadStickerLibrary]);
+
   // Al cambiar de conversación se descarta el adjunto pendiente para no
   // enviarlo al chat equivocado (la vista previa revoca su URL al limpiarse).
   useEffect(() => {
@@ -429,6 +487,9 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (previousChatIdRef.current === chatId) return;
     previousChatIdRef.current = chatId;
     setSelectedFile(null);
+    setStickerPanelOpen(false);
+    setStickerCreateOpen(false);
+    setStickerNotice(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }, [selectedChat?.id]);
 
@@ -1056,9 +1117,43 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     const normalized = safeMessage(message);
     setMessages((previous) => uniqueMessages([...previous, normalized]));
     setChats((previous) => previous.map((chat) => chat.id === normalized.conversation_id
-      ? { ...chat, latest_message: { id: normalized.id, conversation_id: normalized.conversation_id, user_id: normalized.user_id, content: normalized.content, type: normalized.type, created_at: normalized.created_at, reactions: normalized.reactions ?? [] } }
+      ? { ...chat, latest_message: { id: normalized.id, conversation_id: normalized.conversation_id, user_id: normalized.user_id, content: normalized.content, type: normalized.type, created_at: normalized.created_at, reactions: normalized.reactions ?? [], sticker: normalized.sticker ?? null } }
       : chat));
   }, []);
+
+  // Envío exclusivo: `sticker_id` no se combina con texto ni adjunto.
+  const handleSendSticker = useCallback(async (sticker: Sticker) => {
+    const chat = selectedChatRef.current;
+    if (!chat || chat.archived_at || sending) return;
+    if (composer.trim() || selectedFile) {
+      setComposerError("Para enviar un sticker, borra el texto y quita el archivo adjunto.");
+      return;
+    }
+    setSending(true);
+    setComposerError(null);
+    setStickerNotice(null);
+    try {
+      const payload: SendMessageResponse = { sticker_id: sticker.id };
+      if (replyTo) payload.reply_to_message_id = replyTo.id;
+      const sentMessage = await sendMessage(chat.id, payload);
+      if (sentMessage?.id) addIncomingMessage(sentMessage);
+      setStickerPanelOpen(false);
+      setReplyTo(null);
+      void loadChats();
+      window.requestAnimationFrame(() => textAreaRef.current?.focus());
+    } catch (requestError) {
+      if ((requestError as { response?: { status?: number } })?.response?.status === 401) {
+        setSessionExpired(true);
+      }
+      setComposerError(stickerErrorMessage(
+        requestError,
+        "No se pudo enviar el sticker. Inténtalo de nuevo.",
+        "El sticker no se puede enviar en esta conversación.",
+      ));
+    } finally {
+      setSending(false);
+    }
+  }, [composer, selectedFile, sending, replyTo, addIncomingMessage, loadChats]);
 
   const updateMessageReactions = useCallback((
     messageId: number,
@@ -1171,6 +1266,9 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       setDownloadingError(null);
       setReplyTo(null);
       setGroupPanelOpen(false);
+      setStickerPanelOpen(false);
+      setStickerCreateOpen(false);
+      setStickerNotice(null);
       clearSelectedFile();
       setView("chat");
     } catch (requestError) {
@@ -1433,6 +1531,32 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     return () => { document.removeEventListener("pointerdown", onPointer); document.removeEventListener("keydown", onKey); };
   }, [emojiOpen]);
 
+  useEffect(() => {
+    if (!stickerPanelOpen) return;
+    void loadStickerLibrary();
+  }, [stickerPanelOpen, loadStickerLibrary]);
+
+  // El panel se cierra al pulsar fuera o con Escape; mientras el modal de
+  // creación está abierto esos gestos pertenecen al modal.
+  useEffect(() => {
+    if (!stickerPanelOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (stickerCreateOpen) return;
+      if (event.target instanceof Node && stickerPanelRef.current?.contains(event.target)) return;
+      setStickerPanelOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || stickerCreateOpen) return;
+      closeStickerPanel(true);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [stickerPanelOpen, stickerCreateOpen, closeStickerPanel]);
+
   // Escape global (spec 008): cada overlay conserva su propio Escape; sólo se
   // cierra la conversación cuando no hay ninguno abierto ni una respuesta
   // citada en curso. En la vista de perfil, Escape vuelve a los chats.
@@ -1444,7 +1568,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         return;
       }
       if (view !== "chat") return;
-      if (newGroupOpen || groupPanelOpen || emojiOpen || mentionTrigger || reactionPickerOpen) return;
+      if (newGroupOpen || groupPanelOpen || emojiOpen || stickerPanelOpen || stickerCreateOpen || mentionTrigger || reactionPickerOpen) return;
       if (replyTo) return;
       if (!selectedChatRef.current) return;
       selectedChatRef.current = null;
@@ -1455,7 +1579,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [view, newGroupOpen, groupPanelOpen, emojiOpen, mentionTrigger, reactionPickerOpen, replyTo]);
+  }, [view, newGroupOpen, groupPanelOpen, emojiOpen, stickerPanelOpen, stickerCreateOpen, mentionTrigger, reactionPickerOpen, replyTo]);
 
   const directChatFor = useCallback((personId: number) => chats.find((chat) => !chat.is_group && chat.participants.some((participant) => participant.id === personId)), [chats]);
 
@@ -1764,7 +1888,9 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const pinnedMessageId = pinnedMessage?.id ?? null;
   const pinnedAuthor = pinnedMessage?.user?.name ?? "Participante";
   const pinnedExcerpt = pinnedMessage
-    ? (pinnedMessage.content?.trim() || pinnedMessage.attachment?.name || "Archivo adjunto")
+    ? (pinnedMessage.sticker
+      ? "Sticker"
+      : (pinnedMessage.content?.trim() || pinnedMessage.attachment?.name || "Archivo adjunto"))
     : "";
   const canPin = canPinMessages(selectedChat, userId);
 
@@ -1807,7 +1933,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
             const title = chat.name ?? other?.name ?? "Conversación";
             return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted" : ""}`}>
               <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <Users className="h-5 w-5" /> : title.slice(0, 1)} />
-              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other)))}</span></span>
+              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))))}</span></span>
             </button></li>;
           })}</ul>
         </div>}
@@ -1912,6 +2038,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               {messages.map((message) => {
                 const own = message.user_id === userId;
                 const ownerName = message.user?.name ?? "participante";
+                const stickerMessage = Boolean(message.sticker) || message.type === "sticker";
                 const isPinned = pinnedMessageId === message.id;
                 const quoted = message.reply_to_message_id
                   ? messages.find((candidate) => candidate.id === message.reply_to_message_id)
@@ -1936,64 +2063,86 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 <article id={`message-${message.id}`} className={`group flex ${own ? "justify-end" : "justify-start"}`}>
                   <div
                     onDoubleClick={(event) => handleBubbleDoubleClick(event, message)}
-                    className={`max-w-[88%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${own ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted text-foreground"}`}
+                    className={stickerMessage
+                      ? `flex max-w-[88%] flex-col ${own ? "items-end" : "items-start"} text-foreground sm:max-w-[75%]`
+                      : `max-w-[88%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${own ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted text-foreground"}`}
                   >
                     {!own && <p className="mb-1 text-xs font-semibold">{message.user?.name ?? "Participante"}</p>}
-                    {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
+                    {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${stickerMessage ? "border-primary bg-background/70" : own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
                       {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{quotedText}</span></> : <span>Mensaje citado no disponible</span>}
                     </button>}
-                    {message.content && <p className="whitespace-pre-wrap break-words text-sm">{renderMessageContent(message.content, message.mentions, own)}</p>}
-                    {(() => {
-                      const mime = message.attachment?.mime_type ?? "";
-                      // El MIME manda: cubre mensajes antiguos guardados como `file` y audios subidos.
-                      const mediaKind = mime.startsWith("image/") ? "image"
-                        : mime.startsWith("video/") ? "video"
-                          : mime.startsWith("audio/") || message.type === "audio" ? "audio"
-                            : message.type !== "text" ? "file" : null;
-                      if (!mediaKind) return null;
-                      const label = mediaKind === "audio"
-                        ? `Nota de voz de ${message.user?.name ?? "participante"}`
-                        : mediaKind === "image"
-                          ? `Imagen de ${message.user?.name ?? "participante"}`
-                          : `Vídeo de ${message.user?.name ?? "participante"}`;
+                    {stickerMessage ? (
+                      message.sticker ? (
+                        <StickerMessage
+                          sticker={message.sticker}
+                          own={own}
+                          authorName={ownerName}
+                          archived={archived}
+                          library={stickerLibrary}
+                          libraryLoading={stickerLibraryLoading}
+                          libraryError={stickerLibraryError}
+                          onLibraryChanged={loadStickerLibrary}
+                          onSessionExpired={handleSessionExpired}
+                        />
+                      ) : (
+                        <p className="text-sm text-muted-foreground">Sticker no disponible.</p>
+                      )
+                    ) : (
+                      <>
+                        {message.content && <p className="whitespace-pre-wrap break-words text-sm">{renderMessageContent(message.content, message.mentions, own)}</p>}
+                        {(() => {
+                          const mime = message.attachment?.mime_type ?? "";
+                          // El MIME manda: cubre mensajes antiguos guardados como `file` y audios subidos.
+                          const mediaKind = mime.startsWith("image/") ? "image"
+                            : mime.startsWith("video/") ? "video"
+                              : mime.startsWith("audio/") || message.type === "audio" ? "audio"
+                                : message.type !== "text" ? "file" : null;
+                          if (!mediaKind) return null;
+                          const label = mediaKind === "audio"
+                            ? `Nota de voz de ${message.user?.name ?? "participante"}`
+                            : mediaKind === "image"
+                              ? `Imagen de ${message.user?.name ?? "participante"}`
+                              : `Vídeo de ${message.user?.name ?? "participante"}`;
 
-                      // Imagen y vídeo se integran en la burbuja sin caja ni nombre;
-                      // sólo un botón discreto de descarga sobre el contenido.
-                      if (mediaKind === "image" || mediaKind === "video") {
-                        return (
-                          <div className="relative mt-2">
-                            <MediaAttachment messageId={message.id} kind={mediaKind} label={label} />
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="icon"
-                              className="absolute bottom-2 right-2 h-8 w-8 rounded-full border-0 bg-black/55 text-white shadow-sm backdrop-blur hover:bg-black/75"
-                              aria-label={mediaKind === "image" ? "Descargar imagen" : "Descargar vídeo"}
-                              disabled={downloadingId === message.id}
-                              onClick={() => void downloadAttachment(message)}
-                            >
-                              <Download className="h-4 w-4" aria-hidden="true" />
-                            </Button>
-                          </div>
-                        );
-                      }
+                          // Imagen y vídeo se integran en la burbuja sin caja ni nombre;
+                          // sólo un botón discreto de descarga sobre el contenido.
+                          if (mediaKind === "image" || mediaKind === "video") {
+                            return (
+                              <div className="relative mt-2">
+                                <MediaAttachment messageId={message.id} kind={mediaKind} label={label} />
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="icon"
+                                  className="absolute bottom-2 right-2 h-8 w-8 rounded-full border-0 bg-black/55 text-white shadow-sm backdrop-blur hover:bg-black/75"
+                                  aria-label={mediaKind === "image" ? "Descargar imagen" : "Descargar vídeo"}
+                                  disabled={downloadingId === message.id}
+                                  onClick={() => void downloadAttachment(message)}
+                                >
+                                  <Download className="h-4 w-4" aria-hidden="true" />
+                                </Button>
+                              </div>
+                            );
+                          }
 
-                      const name = message.attachment?.name ?? (mediaKind === "audio" ? "Nota de voz" : "Archivo adjunto");
-                      const size = message.attachment ? <span className="ml-2 text-xs opacity-75">{formatBytes(message.attachment.size_bytes)}</span> : null;
+                          const name = message.attachment?.name ?? (mediaKind === "audio" ? "Nota de voz" : "Archivo adjunto");
+                          const size = message.attachment ? <span className="ml-2 text-xs opacity-75">{formatBytes(message.attachment.size_bytes)}</span> : null;
 
-                      return (
-                        <div className="mt-2 space-y-2 rounded-md border border-current/20 p-2 text-sm">
-                          {mediaKind === "audio" && <AudioAttachment messageId={message.id} label={label} />}
-                          <div className="flex items-center gap-2">
-                            {mediaKind === "file" && <FilePlus2 className="h-4 w-4 flex-shrink-0" />}
-                            <span className="min-w-0 flex-1 truncate">{name}{size}</span>
-                            <Button type="button" variant="ghost" size="sm" disabled={downloadingId === message.id} onClick={() => void downloadAttachment(message)}>{downloadingId === message.id ? "Descargando…" : "Descargar"}</Button>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                    {message.link_preview && (
-                      <LinkPreviewCard messageId={message.id} preview={message.link_preview} />
+                          return (
+                            <div className="mt-2 space-y-2 rounded-md border border-current/20 p-2 text-sm">
+                              {mediaKind === "audio" && <AudioAttachment messageId={message.id} label={label} />}
+                              <div className="flex items-center gap-2">
+                                {mediaKind === "file" && <FilePlus2 className="h-4 w-4 flex-shrink-0" />}
+                                <span className="min-w-0 flex-1 truncate">{name}{size}</span>
+                                <Button type="button" variant="ghost" size="sm" disabled={downloadingId === message.id} onClick={() => void downloadAttachment(message)}>{downloadingId === message.id ? "Descargando…" : "Descargar"}</Button>
+                              </div>
+                            </div>
+                          );
+                        })()}
+                        {message.link_preview && (
+                          <LinkPreviewCard messageId={message.id} preview={message.link_preview} />
+                        )}
+                      </>
                     )}
                     <MessageReactionChips
                       reactions={message.reactions ?? []}
@@ -2001,7 +2150,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                       busy={reactionBusyIds.has(message.id)}
                       onToggle={(emoji) => void handleReaction(message, emoji)}
                     />
-                    <div className={`mt-2 flex items-center justify-between gap-4 text-[11px] ${own ? "text-primary-foreground/75" : "text-muted-foreground"}`}>
+                    <div className={`mt-2 flex items-center justify-between gap-4 text-[11px] ${stickerMessage ? "text-muted-foreground" : own ? "text-primary-foreground/75" : "text-muted-foreground"}`}>
                       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
                       {!archived && <div className="flex items-center gap-1">
                         <ReactionPicker
@@ -2077,10 +2226,43 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               </div>
               <Button type="button" variant="ghost" size="icon" aria-label="Quitar archivo adjunto" onClick={clearSelectedFile}><X className="h-4 w-4" /></Button>
             </div>}
+            {stickerNotice && <p role="status" className="mb-2 text-sm text-emerald-700 dark:text-emerald-400">{stickerNotice}</p>}
             {composerError && <p role="alert" className="mb-2 text-sm text-destructive">{composerError}</p>}
             {uploadProgress !== null && <p role="status" className="mb-2 text-sm">Subiendo archivo: {uploadProgress}%</p>}
             <div className="flex items-end gap-2">
               <div className="flex gap-1">
+                <div className="relative" ref={stickerPanelRef}>
+                  <Button
+                    ref={stickerTriggerRef}
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label="Stickers"
+                    aria-expanded={stickerPanelOpen}
+                    aria-haspopup="dialog"
+                    disabled={sending}
+                    onClick={() => setStickerPanelOpen((open) => !open)}
+                  >
+                    <StickerIcon className="h-5 w-5" aria-hidden="true" />
+                  </Button>
+                  {stickerPanelOpen && (
+                    <StickerPanel
+                      library={stickerLibrary}
+                      loading={stickerLibraryLoading}
+                      error={stickerLibraryError}
+                      sending={sending}
+                      onRetry={() => void loadStickerLibrary()}
+                      onClose={handleCloseStickerPanel}
+                      onSendSticker={(sticker) => void handleSendSticker(sticker)}
+                      onCreateSticker={() => {
+                        setStickerCreateOpen(true);
+                        setStickerNotice(null);
+                      }}
+                      onLibraryChanged={loadStickerLibrary}
+                      onSessionExpired={handleSessionExpired}
+                    />
+                  )}
+                </div>
                 <input ref={fileInputRef} className="sr-only" type="file" accept={ATTACHMENT_ACCEPT} aria-label="Adjuntar archivo" onChange={chooseAttachment} />
                 <Button type="button" variant="ghost" size="icon" aria-label="Adjuntar un archivo" disabled={sending || Boolean(selectedFile)} onClick={() => fileInputRef.current?.click()}><ImagePlus className="h-5 w-5" /></Button>
                 <div className="relative" ref={emojiPanelRef}>
@@ -2179,6 +2361,15 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           <footer className="mt-5 flex flex-wrap justify-end gap-2"><Button type="button" variant="ghost" onClick={() => setNewGroupOpen(false)}>Cancelar</Button><Button type="submit" disabled={groupCreating || groupSelection.length === 0}>{groupCreating ? "Creando…" : `Crear grupo (${groupSelection.length + 1})`}</Button></footer>
         </form>
       </div>}
+
+      {stickerCreateOpen && (
+        <StickerCreateDialog
+          collections={stickerLibrary?.collections ?? []}
+          onClose={closeStickerCreate}
+          onCreated={handleStickerCreated}
+          onSessionExpired={handleSessionExpired}
+        />
+      )}
     </main>
   );
 }

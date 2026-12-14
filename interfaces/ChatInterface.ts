@@ -1,4 +1,4 @@
-import type { Message, MessageReaction } from "./MessageInterface";
+import type { Message, MessageReaction, MessageSticker } from "./MessageInterface";
 
 export type GroupRole = "creator" | "admin" | "member";
 
@@ -54,6 +54,7 @@ export interface Chat {
     created_at: string;
     // El contrato incluye el agregado sin identidades de terceros.
     reactions?: MessageReaction[];
+    sticker?: MessageSticker | null;
   } | null;
   // Fijado único de la conversación (spec 008). La forma es la misma que la de
   // un mensaje serializado; `null` cuando no hay ninguno.

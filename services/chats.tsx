@@ -8,6 +8,7 @@ import type {
 } from "@/interfaces/MessageInterface";
 import { normalizeLinkPreview } from "@/lib/link-preview";
 import { normalizeReactions } from "@/lib/reactions";
+import { normalizeStickerRef } from "./stickers";
 import api from "./network";
 
 // Las respuestas se consumen por la API Sanctum; no se usan rutas públicas de archivos.
@@ -40,6 +41,7 @@ function safeChat(chat: Chat): Chat {
       type: chat.latest_message.type,
       created_at: chat.latest_message.created_at,
       reactions: normalizeReactions(chat.latest_message.reactions),
+      sticker: normalizeStickerRef(chat.latest_message.sticker),
     } : null,
     // El fijado usa la misma allowlist que cualquier mensaje del historial.
     pinned_message: chat.pinned_message ? safeMessage(chat.pinned_message) : null,
@@ -105,6 +107,7 @@ export function safeMessage(message: Message): Message {
     reactions: normalizeReactions(message.reactions),
     mentions: normalizeMentions(message.mentions),
     link_preview: normalizeLinkPreview(message.link_preview),
+    sticker: normalizeStickerRef(message.sticker),
   };
 }
 

@@ -36,6 +36,12 @@ export interface LinkPreview {
   image_url: string | null;
 }
 
+// Referencia mínima del sticker adjunta a un mensaje (spec 014). Sin storage_key.
+export interface MessageSticker {
+  id: number;
+  image_url: string | null;
+}
+
 export interface Message {
   id: number;
   conversation_id: number;
@@ -57,14 +63,21 @@ export interface Message {
   reactions?: MessageReaction[];
   mentions?: MessageMention[];
   link_preview?: LinkPreview | null;
+  sticker?: MessageSticker | null;
 }
 
-export interface SendMessageResponse {
-  content: string;
-  type?: "text";
-  reply_to_message_id?: number;
-  mentions?: number[];
-}
+// `sticker_id` es exclusivo: no se combina con `content` ni con adjuntos.
+export type SendMessageResponse =
+  | {
+    content: string;
+    type?: "text";
+    reply_to_message_id?: number;
+    mentions?: number[];
+  }
+  | {
+    sticker_id: number;
+    reply_to_message_id?: number;
+  };
 
 export interface MessageReactionResponse {
   message_id: number;
