@@ -17,6 +17,7 @@ import {
   MAX_STICKER_BYTES,
   STICKER_ACCEPT,
   STICKER_OUTPUT_SIZE,
+  isAnimatedSticker,
   stickerErrorMessage,
   validateStickerImage,
 } from "@/lib/stickers";
@@ -55,6 +56,7 @@ export default function StickerCreateDialog({
 }: StickerCreateDialogProps) {
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
+  const [isAnimated, setIsAnimated] = useState(false);
   const [imageLoaded, setImageLoaded] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState<CropOffset>({ x: 0, y: 0 });
@@ -105,9 +107,27 @@ export default function StickerCreateDialog({
     setError(null);
   }, [sourceUrl]);
 
+  // Detecta si el archivo elegido es GIF o WebP animado para omitir el recorte.
+  useEffect(() => {
+    if (!sourceFile) {
+      setIsAnimated(false);
+      return;
+    }
+    let cancelled = false;
+    setIsAnimated(false);
+    void isAnimatedSticker(sourceFile)
+      .then((animated) => {
+        if (!cancelled) setIsAnimated(animated);
+      })
+      .catch(() => {
+        if (!cancelled) setIsAnimated(false);
+      });
+    return () => { cancelled = true; };
+  }, [sourceFile]);
+
   // Dibuja el recorte cada vez que cambia la imagen, el zoom o el arrastre.
   useEffect(() => {
-    if (!imageLoaded) return;
+    if (!imageLoaded || isAnimated) return;
     const canvas = canvasRef.current;
     const image = sourceImageRef.current;
     if (!canvas || !image) return;
@@ -118,7 +138,7 @@ export default function StickerCreateDialog({
     } catch {
       setError("No se pudo mostrar la vista previa del recorte.");
     }
-  }, [imageLoaded, zoom, offset]);
+  }, [imageLoaded, isAnimated, zoom, offset]);
 
   const chooseImage = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -212,7 +232,7 @@ export default function StickerCreateDialog({
     event.preventDefault();
     const image = sourceImageRef.current;
     if (!sourceFile || !sourceUrl || !imageLoaded || !image) {
-      setError("Elige una imagen JPG, PNG o WebP de hasta 1 MiB.");
+      setError("Elige una imagen JPG, PNG, WebP o GIF de hasta 2.5 MiB.");
       return;
     }
     const trimmedCollection = newCollectionName.trim();
@@ -240,14 +260,21 @@ export default function StickerCreateDialog({
         collectionId = Number(destination.replace("collection:", ""));
       }
 
-      const blob = await exportStickerBlob(
-        image,
-        zoom,
-        clampStickerOffset(offset, image, zoom, STICKER_OUTPUT_SIZE),
-      );
-      if (blob.size > MAX_STICKER_BYTES) {
-        setError("El sticker recortado supera 1 MiB. Prueba con otra imagen.");
-        return;
+      // Los animados se suben tal cual; los estáticos pasan por el recorte 1:1.
+      const animated = await isAnimatedSticker(sourceFile).catch(() => false);
+      let blob: Blob;
+      if (animated) {
+        blob = sourceFile;
+      } else {
+        blob = await exportStickerBlob(
+          image,
+          zoom,
+          clampStickerOffset(offset, image, zoom, STICKER_OUTPUT_SIZE),
+        );
+        if (blob.size > MAX_STICKER_BYTES) {
+          setError("El sticker recortado supera 2.5 MiB. Prueba con otra imagen.");
+          return;
+        }
       }
       const sticker = await createSticker(blob, { collectionId, isFavorite });
       await onCreated(sticker);
@@ -333,7 +360,7 @@ export default function StickerCreateDialog({
               </span>
             )}
           </div>
-          <p className="text-xs text-muted-foreground">JPG, PNG o WebP · máximo 1 MiB.</p>
+          <p className="text-xs text-muted-foreground">JPG, PNG, WebP o GIF · máximo 2.5 MiB.</p>
         </div>
 
         {sourceUrl && (
@@ -352,47 +379,62 @@ export default function StickerCreateDialog({
               }}
             />
 
-            <div className="flex flex-col items-center gap-3">
-              <canvas
-                ref={canvasRef}
-                width={STICKER_OUTPUT_SIZE}
-                height={STICKER_OUTPUT_SIZE}
-                tabIndex={0}
-                aria-label="Vista previa del recorte"
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={endDrag}
-                onPointerCancel={endDrag}
-                onKeyDown={handleCanvasKeyDown}
-                className={`aspect-square w-64 max-w-full touch-none rounded-lg border bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
-                  dragging ? "cursor-grabbing" : "cursor-grab"
-                }`}
-              />
-              <p className="text-center text-xs text-muted-foreground">
-                Arrastra la imagen o usa las flechas para encuadrar el cuadrado 1:1. Se guardará en {STICKER_OUTPUT_SIZE} × {STICKER_OUTPUT_SIZE} px.
-              </p>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="sticker-zoom">Zoom</Label>
-                <span aria-live="polite" className="text-xs text-muted-foreground">{zoom.toFixed(1)}×</span>
+            {isAnimated ? (
+              <div className="flex flex-col items-center gap-3">
+                <img
+                  src={sourceUrl}
+                  alt="Vista previa del sticker animado"
+                  className="h-64 w-64 max-w-full rounded-lg border bg-muted object-contain"
+                />
+                <p role="status" className="text-center text-xs text-muted-foreground">
+                  Los stickers animados se guardan sin recorte
+                </p>
               </div>
-              <input
-                id="sticker-zoom"
-                type="range"
-                min={1}
-                max={3}
-                step={0.05}
-                value={zoom}
-                disabled={uploading}
-                onChange={(event) => updateZoom(Number(event.target.value))}
-                className="w-full accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
-              />
-              <Button type="button" variant="link" size="sm" className="px-0" disabled={uploading} onClick={resetCrop}>
-                Restablecer encuadre
-              </Button>
-            </div>
+            ) : (
+              <>
+                <div className="flex flex-col items-center gap-3">
+                  <canvas
+                    ref={canvasRef}
+                    width={STICKER_OUTPUT_SIZE}
+                    height={STICKER_OUTPUT_SIZE}
+                    tabIndex={0}
+                    aria-label="Vista previa del recorte"
+                    onPointerDown={handlePointerDown}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
+                    onKeyDown={handleCanvasKeyDown}
+                    className={`aspect-square w-64 max-w-full touch-none rounded-lg border bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
+                      dragging ? "cursor-grabbing" : "cursor-grab"
+                    }`}
+                  />
+                  <p className="text-center text-xs text-muted-foreground">
+                    Arrastra la imagen o usa las flechas para encuadrar el cuadrado 1:1. Se guardará en {STICKER_OUTPUT_SIZE} × {STICKER_OUTPUT_SIZE} px.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="sticker-zoom">Zoom</Label>
+                    <span aria-live="polite" className="text-xs text-muted-foreground">{zoom.toFixed(1)}×</span>
+                  </div>
+                  <input
+                    id="sticker-zoom"
+                    type="range"
+                    min={1}
+                    max={3}
+                    step={0.05}
+                    value={zoom}
+                    disabled={uploading}
+                    onChange={(event) => updateZoom(Number(event.target.value))}
+                    className="w-full accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+                  />
+                  <Button type="button" variant="link" size="sm" className="px-0" disabled={uploading} onClick={resetCrop}>
+                    Restablecer encuadre
+                  </Button>
+                </div>
+              </>
+            )}
 
             <fieldset className="space-y-2 rounded-lg border p-3">
               <legend className="px-1 text-sm font-medium">Guardar en</legend>

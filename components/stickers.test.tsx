@@ -417,13 +417,13 @@ describe("crear sticker con recorte cuadrado", () => {
     expect(screen.getByRole("button", { name: "Cerrar creación de sticker" })).toHaveFocus();
     const input = within(dialog).getByLabelText("Imagen para crear sticker");
 
-    fireEvent.change(input, { target: { files: [new File(["gif"], "animado.gif", { type: "image/gif" })] } });
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Elige una imagen JPEG, PNG o WebP.");
+    fireEvent.change(input, { target: { files: [new File(["vector"], "vector.svg", { type: "image/svg+xml" })] } });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Elige una imagen JPEG, PNG, WebP o GIF.");
 
     const huge = new File(["big"], "grande.png", { type: "image/png" });
-    Object.defineProperty(huge, "size", { value: 1024 * 1024 + 1 });
+    Object.defineProperty(huge, "size", { value: 2.5 * 1024 * 1024 + 1 });
     fireEvent.change(input, { target: { files: [huge] } });
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("La imagen no puede superar 1 MiB.");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("La imagen no puede superar 2.5 MiB.");
     expect(dialog.querySelector('img[data-sticker-source]')).toBeNull();
 
     const valid = new File(["img"], "foto.png", { type: "image/png" });
@@ -521,6 +521,80 @@ describe("crear sticker con recorte cuadrado", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
     await waitFor(() => expect(mocks.createStickerCollection).toHaveBeenCalledWith("Nueva"));
     await waitFor(() => expect(mocks.createSticker).toHaveBeenLastCalledWith(expect.any(Blob), { collectionId: 12, isFavorite: false }));
+  });
+
+  it("sube un GIF animado sin recorte y permite guardarlo en favoritos", async () => {
+    mocks.createSticker.mockResolvedValue({
+      id: 302,
+      image_url: "/api/stickers/302/image",
+      is_favorite: true,
+      collection_id: null,
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+    expect(input).toHaveAttribute("accept", ".jpg,.jpeg,.png,.webp,.gif");
+
+    const gif = new File(["gif"], "animado.gif", { type: "image/gif" });
+    fireEvent.change(input, { target: { files: [gif] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    fireEvent.load(source);
+
+    expect(await within(dialog).findByText("Los stickers animados se guardan sin recorte")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
+    const preview = within(dialog).getByRole("img", { name: "Vista previa del sticker animado" });
+    expect(preview).toHaveAttribute("src", expect.stringContaining("blob:"));
+
+    await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+    await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
+    expect(mocks.createSticker.mock.calls[0][0]).toBe(gif);
+    expect(mocks.createSticker.mock.calls[0][1]).toEqual({ collectionId: null, isFavorite: true });
+  });
+
+  it("sube un WebP animado sin recorte a una colección existente", async () => {
+    mocks.createSticker.mockResolvedValue({
+      id: 303,
+      image_url: "/api/stickers/303/image",
+      is_favorite: false,
+      collection_id: 5,
+    });
+    const bytes = new Uint8Array(30);
+    bytes.set([0x52, 0x49, 0x46, 0x46], 0);
+    bytes.set([0x57, 0x45, 0x42, 0x50], 8);
+    bytes.set([0x56, 0x50, 0x38, 0x58], 12);
+    bytes[20] = 0x02;
+    const webp = new File([bytes.buffer as ArrayBuffer], "animado.webp", { type: "image/webp" });
+
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+    await openDirectChat(user);
+
+    await user.click(screen.getByRole("button", { name: "Stickers" }));
+    const panel = await screen.findByRole("dialog", { name: "Panel de stickers" });
+    await within(panel).findByRole("button", { name: "Enviar sticker 101" });
+    await user.click(within(panel).getByRole("button", { name: "Crear sticker" }));
+    const dialog = await screen.findByRole("dialog", { name: "Crear sticker" });
+    const input = within(dialog).getByLabelText("Imagen para crear sticker");
+
+    fireEvent.change(input, { target: { files: [webp] } });
+    const source = dialog.querySelector<HTMLImageElement>('img[data-sticker-source]')!;
+    fireEvent.load(source);
+
+    expect(await within(dialog).findByText("Los stickers animados se guardan sin recorte")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Vista previa del recorte")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByLabelText("Reacciones"));
+    await user.click(within(dialog).getByRole("button", { name: "Guardar sticker" }));
+
+    await waitFor(() => expect(mocks.createSticker).toHaveBeenCalledTimes(1));
+    expect(mocks.createSticker.mock.calls[0][0]).toBe(webp);
+    expect(mocks.createSticker.mock.calls[0][1]).toEqual({ collectionId: 5, isFavorite: false });
   });
 });
 

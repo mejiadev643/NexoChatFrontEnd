@@ -1,6 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clampStickerOffset, drawStickerCrop, exportStickerBlob, maxStickerOffset } from "@/lib/sticker-crop";
-import { STICKER_OUTPUT_SIZE } from "@/lib/stickers";
+import { STICKER_OUTPUT_SIZE, isAnimatedSticker, isAnimatedWebPHeader } from "@/lib/stickers";
+
+function webpBytes(options: { vp8x?: boolean; animationFlag?: number }): Uint8Array {
+  const bytes = new Uint8Array(30);
+  bytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  bytes.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+  if (options.vp8x) {
+    bytes.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+    bytes[20] = options.animationFlag ?? 0;
+  } else {
+    bytes.set([0x56, 0x50, 0x38, 0x20], 12); // VP8 (estático)
+  }
+  return bytes;
+}
 
 describe("recorte cuadrado de stickers", () => {
   let drawImage: ReturnType<typeof vi.fn>;
@@ -67,5 +80,28 @@ describe("recorte cuadrado de stickers", () => {
     expect(createdCanvases[0].height).toBe(512);
     expect(drawImage).toHaveBeenCalledTimes(1);
     expect(clearRect).toHaveBeenCalledWith(0, 0, 512, 512);
+  });
+});
+
+describe("detección de stickers animados", () => {
+  it("reconoce WebP animado por VP8X con flag 0x02 y estático en otros casos", () => {
+    expect(isAnimatedWebPHeader(webpBytes({ vp8x: true, animationFlag: 0x02 }))).toBe(true);
+    expect(isAnimatedWebPHeader(webpBytes({ vp8x: true, animationFlag: 0x02 | 0x10 }))).toBe(true);
+    expect(isAnimatedWebPHeader(webpBytes({ vp8x: true, animationFlag: 0x10 }))).toBe(false);
+    expect(isAnimatedWebPHeader(webpBytes({ vp8x: true, animationFlag: 0 }))).toBe(false);
+    expect(isAnimatedWebPHeader(webpBytes({ vp8x: false }))).toBe(false);
+    expect(isAnimatedWebPHeader(new Uint8Array(10))).toBe(false);
+  });
+
+  it("clasifica GIF por MIME y WebP animado/estático por cabecera", async () => {
+    const gif = new File(["gif"], "animado.gif", { type: "image/gif" });
+    const png = new File(["png"], "foto.png", { type: "image/png" });
+    const animatedWebp = new File([webpBytes({ vp8x: true, animationFlag: 0x02 }).buffer as ArrayBuffer], "animado.webp", { type: "image/webp" });
+    const staticWebp = new File([webpBytes({ vp8x: false }).buffer as ArrayBuffer], "estatico.webp", { type: "image/webp" });
+
+    await expect(isAnimatedSticker(gif)).resolves.toBe(true);
+    await expect(isAnimatedSticker(png)).resolves.toBe(false);
+    await expect(isAnimatedSticker(animatedWebp)).resolves.toBe(true);
+    await expect(isAnimatedSticker(staticWebp)).resolves.toBe(false);
   });
 });

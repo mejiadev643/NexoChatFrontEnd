@@ -124,6 +124,7 @@ function appendStickerOptions(
 function extensionForBlob(blob: Blob): string {
   if (blob.type === "image/jpeg") return "jpg";
   if (blob.type === "image/webp") return "webp";
+  if (blob.type === "image/gif") return "gif";
   return "png";
 }
 

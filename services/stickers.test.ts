@@ -151,15 +151,35 @@ describe("servicios de stickers", () => {
     expect(get).toHaveBeenCalledWith("/api/stickers/31/image", { responseType: "blob" });
   });
 
-  it("valida MIME y tamaño máximo de 1 MiB en cliente", () => {
+  it("valida MIME y tamaño máximo de 2.5 MiB en cliente", () => {
+    expect(MAX_STICKER_BYTES).toBe(2_621_440);
     expect(validateStickerImage(new File(["ok"], "ok.png", { type: "image/png" }))).toBeNull();
     expect(validateStickerImage(new File(["ok"], "ok.webp", { type: "image/webp" }))).toBeNull();
-    expect(validateStickerImage(new File(["x"], "x.gif", { type: "image/gif" })))
-      .toBe("Elige una imagen JPEG, PNG o WebP.");
+    expect(validateStickerImage(new File(["ok"], "ok.gif", { type: "image/gif" }))).toBeNull();
+    expect(validateStickerImage(new File(["vector"], "x.svg", { type: "image/svg+xml" })))
+      .toBe("Elige una imagen JPEG, PNG, WebP o GIF.");
+
+    const exact = new File(["big"], "limite.jpg", { type: "image/jpeg" });
+    Object.defineProperty(exact, "size", { value: MAX_STICKER_BYTES });
+    expect(validateStickerImage(exact)).toBeNull();
 
     const tooBig = new File(["big"], "grande.jpg", { type: "image/jpeg" });
     Object.defineProperty(tooBig, "size", { value: MAX_STICKER_BYTES + 1 });
-    expect(validateStickerImage(tooBig)).toBe("La imagen no puede superar 1 MiB.");
+    expect(validateStickerImage(tooBig)).toBe("La imagen no puede superar 2.5 MiB.");
+  });
+
+  it("adjunta un GIF con extensión .gif al crear el sticker", async () => {
+    const post = vi.spyOn(api, "post").mockResolvedValueOnce({
+      data: { id: 22, image_url: "/api/stickers/22/image", is_favorite: true, collection_id: null },
+    } as never);
+
+    const gif = new Blob(["gif"], { type: "image/gif" });
+    await createSticker(gif);
+
+    const [, body] = post.mock.calls[0] as unknown as [string, FormData];
+    const image = body.get("image") as File;
+    expect(image.type).toBe("image/gif");
+    expect(image.name).toBe("sticker.gif");
   });
 
   it("mapea sticker en safeMessage con allowlist y descarta storage_key", () => {
