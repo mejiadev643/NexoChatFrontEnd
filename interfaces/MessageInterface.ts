@@ -26,6 +26,16 @@ export interface MessageMention {
   name: string;
 }
 
+// Metadatos del primer enlace del mensaje (spec 011). `image_url` apunta al
+// endpoint autenticado de la vista previa o es null; nunca se carga remota.
+export interface LinkPreview {
+  url: string;
+  title: string | null;
+  description: string | null;
+  site_name: string | null;
+  image_url: string | null;
+}
+
 export interface Message {
   id: number;
   conversation_id: number;
@@ -46,6 +56,7 @@ export interface Message {
   attachment?: { name: string; mime_type: string; size_bytes: number } | null;
   reactions?: MessageReaction[];
   mentions?: MessageMention[];
+  link_preview?: LinkPreview | null;
 }
 
 export interface SendMessageResponse {

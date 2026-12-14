@@ -41,7 +41,8 @@ export function unlockAudio(): void {
   if (!Constructor) return;
   if (!context || context.state === "closed") {
     try {
-      context = new Constructor();
+      // latencyHint interactivo reduce el retraso del primer aviso.
+      context = new Constructor({ latencyHint: "interactive" });
     } catch {
       return;
     }
@@ -54,21 +55,23 @@ export function unlockAudio(): void {
 function scheduleTone(active: AudioContext): void {
   const now = active.currentTime;
   const master = active.createGain();
+  // Antes 0.18: sonaba muy bajo en altavoces de portátil.
   master.gain.setValueAtTime(0.0001, now);
-  master.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
-  master.gain.exponentialRampToValueAtTime(0.0001, now + 0.32);
+  master.gain.exponentialRampToValueAtTime(0.75, now + 0.015);
+  master.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
   master.connect(active.destination);
 
   [
-    { frequency: 880, start: 0, duration: 0.14 },
-    { frequency: 1174.66, start: 0.12, duration: 0.2 },
+    { frequency: 880, start: 0, duration: 0.18 },
+    { frequency: 1174.66, start: 0.13, duration: 0.26 },
   ].forEach(({ frequency, start, duration }) => {
     const oscillator = active.createOscillator();
     const gain = active.createGain();
-    oscillator.type = "sine";
+    // Onda triangular: más presencia que la senoidal a bajo volumen.
+    oscillator.type = "triangle";
     oscillator.frequency.setValueAtTime(frequency, now + start);
     gain.gain.setValueAtTime(0.0001, now + start);
-    gain.gain.exponentialRampToValueAtTime(1, now + start + 0.01);
+    gain.gain.exponentialRampToValueAtTime(1, now + start + 0.008);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + start + duration);
     oscillator.connect(gain);
     gain.connect(master);
@@ -90,16 +93,10 @@ export function playNotificationSound(): void {
     unlockAudio();
     if (!context) return;
 
-    // Si el contexto sigue suspendido (autoplay), esperamos a reanudarlo antes
-    // de programar las notas; así el primer aviso también suena.
-    if (context.state === "suspended") {
-      void context.resume().then(() => {
-        if (context && context.state === "running") scheduleTone(context);
-      }).catch(() => undefined);
-      return;
-    }
-
+    // Programamos ya y reanudamos después: si el navegador suspendió el
+    // contexto, las notas suenan en cuanto se reanuda, sin esperar la promesa.
     scheduleTone(context);
+    if (context.state === "suspended") void context.resume().catch(() => undefined);
   } catch {
     // Nunca debe romper la mensajería por un fallo de audio.
   }

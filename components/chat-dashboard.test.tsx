@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   upload: vi.fn(),
   read: vi.fn(),
   download: vi.fn(),
+  fetchPreviewImage: vi.fn(),
   addReaction: vi.fn(),
   removeReaction: vi.fn(),
   pinMessage: vi.fn(),
@@ -40,6 +41,7 @@ vi.mock("@/services/chats", () => ({
   uploadMessageAttachment: mocks.upload,
   markMessagesAsRead: mocks.read,
   downloadMessageAttachment: mocks.download,
+  fetchMessagePreviewImage: mocks.fetchPreviewImage,
   // La normalización real se prueba en services/chats.test.ts; aquí basta la identidad.
   safeMessage: (message: Message) => message,
   addMessageReaction: mocks.addReaction,
@@ -111,6 +113,7 @@ beforeEach(() => {
   mocks.upload.mockReset();
   mocks.read.mockReset().mockResolvedValue({ unread_count: 0 });
   mocks.download.mockReset().mockResolvedValue(new Blob(["audio"], { type: "audio/webm" }));
+  mocks.fetchPreviewImage.mockReset().mockResolvedValue(new Blob(["preview"], { type: "image/png" }));
   mocks.addReaction.mockReset();
   mocks.removeReaction.mockReset();
   mocks.pinMessage.mockReset();
@@ -270,9 +273,11 @@ describe("panel de conversaciones", () => {
     expect(mocks.fetchMessages).toHaveBeenCalledWith(10);
   });
 
-  it("crea un chat sólo cuando no existe uno con esa persona", async () => {
+  it("abre un chat recién creado aunque la lista oculte conversaciones vacías", async () => {
     const created = { ...directChat, id: 20 };
-    mocks.fetchChats.mockResolvedValueOnce([]).mockResolvedValueOnce([created]);
+    // Mientras no tenga mensajes, el backend no lo devuelve en la lista.
+    let visible: typeof directChat[] = [];
+    mocks.fetchChats.mockImplementation(async () => visible);
     const user = userEvent.setup();
     render(<ChatDashboard onLogout={vi.fn()} />);
 
@@ -281,6 +286,14 @@ describe("panel de conversaciones", () => {
 
     await waitFor(() => expect(mocks.createChat).toHaveBeenCalledWith([8, 1]));
     expect(mocks.fetchMessages).toHaveBeenCalledWith(20);
+    expect(screen.queryByText(/no apareció en la lista/)).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("Escribe un mensaje")).toBeInTheDocument();
+
+    // Al enviar el primer mensaje deja de estar vacío y aparece en la lista.
+    visible = [created];
+    await user.type(screen.getByLabelText("Escribe un mensaje"), "hola");
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Ana Prueba/ })).toBeInTheDocument());
   });
 
   it("mantiene nombre/presencia sin avatar no compartido y sólo descarga el avatar cuando hay URL", async () => {
@@ -1720,6 +1733,52 @@ describe("panel de conversaciones", () => {
     expect(screen.queryByText(/Respondiendo a/)).not.toBeInTheDocument();
   });
 
+  it("muestra «mensajes nuevos» al recibir mientras se lee historial y los limpia al bajar", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([sampleMessage({ id: 44, conversation_id: 10 })]);
+    mocks.echo.mockReturnValue(echo);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Mensaje original");
+    await waitFor(() => expect(handlers.has("user.1:.message.new")).toBe(true));
+
+    // Al final del scroll no hay separador.
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10, unread_count: 1, message: sampleMessage({ id: 60, user_id: 8 }),
+    }));
+    expect(screen.queryByRole("separator", { name: "Mensajes nuevos" })).not.toBeInTheDocument();
+
+    // Leyendo historial (arriba) sí aparece y cuenta los nuevos.
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true, configurable: true });
+    fireEvent.scroll(viewport);
+
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10, unread_count: 2, message: sampleMessage({ id: 61, user_id: 8 }),
+    }));
+    expect(await screen.findByText("1 mensaje nuevo")).toBeInTheDocument();
+
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10, unread_count: 3, message: sampleMessage({ id: 62, user_id: 8 }),
+    }));
+    expect(await screen.findByText("2 mensajes nuevos")).toBeInTheDocument();
+    // La burbuja del botón flotante también indica cuántos son nuevos.
+    const jumpButton = screen.getByRole("button", { name: "Ir al último mensaje (2 nuevos)" });
+    expect(within(jumpButton.parentElement as HTMLElement).getByText("2")).toBeInTheDocument();
+
+    // Al volver al final desaparece.
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+    await user.click(screen.getByRole("button", { name: "2 mensajes nuevos" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Mensajes nuevos" })).not.toBeInTheDocument());
+  });
+
   it("muestra el botón para ir al último mensaje sólo fuera del final y baja con scroll suave", async () => {
     mocks.fetchChats.mockResolvedValue([groupChat]);
     mocks.fetchMessages.mockResolvedValue([sampleMessage({ id: 50, conversation_id: 30 })]);
@@ -3063,5 +3122,132 @@ describe("panel de conversaciones", () => {
     await waitFor(() => expect(mocks.deleteConversation).toHaveBeenCalledWith(30));
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Equipo" })).not.toBeInTheDocument());
     expect(screen.getByText("Tus conversaciones, en privado")).toBeInTheDocument();
+  });
+
+  it("actualiza la tarjeta al recibir message.preview e ignora otros chats o mensajes no cargados", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.echo.mockReturnValue(echo);
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 44, content: "Mira https://ejemplo.test/nota" }),
+    ]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await waitFor(() => expect(handlers.has("conversation.10:.message.preview")).toBe(true));
+    const onPreview = handlers.get("conversation.10:.message.preview")!;
+
+    // Otro chat: se ignora.
+    act(() => onPreview({
+      conversation_id: 99,
+      message_id: 44,
+      link_preview: {
+        url: "https://otro.test",
+        title: "Otro chat",
+        description: null,
+        site_name: null,
+        image_url: null,
+      },
+    }));
+    expect(screen.queryByRole("link", { name: /Abrir enlace:/ })).not.toBeInTheDocument();
+
+    // Mensaje no cargado: se ignora.
+    act(() => onPreview({
+      conversation_id: 10,
+      message_id: 999,
+      link_preview: {
+        url: "https://no-cargado.test",
+        title: "No cargado",
+        description: null,
+        site_name: null,
+        image_url: null,
+      },
+    }));
+    expect(screen.queryByRole("link", { name: /Abrir enlace:/ })).not.toBeInTheDocument();
+
+    act(() => onPreview({
+      conversation_id: 10,
+      message_id: 44,
+      link_preview: {
+        url: "https://ejemplo.test/nota",
+        title: "Título remoto",
+        description: "Descripción remota",
+        site_name: "Ejemplo",
+        image_url: null,
+      },
+    }));
+
+    const card = await screen.findByRole("link", {
+      name: "Abrir enlace: Título remoto (se abre en una pestaña nueva)",
+    });
+    expect(card).toHaveAttribute("href", "https://ejemplo.test/nota");
+    expect(card).toHaveAttribute("target", "_blank");
+    expect(card).toHaveAttribute("rel", "noopener noreferrer nofollow");
+    expect(within(card).getByText("Descripción remota")).toBeInTheDocument();
+  });
+
+  it("muestra link_preview cargado en el payload y no añade tarjeta a mensajes antiguos", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({ id: 43, content: "Mensaje antiguo sin vista previa" }),
+      sampleMessage({
+        id: 44,
+        content: "Mira https://ejemplo.test/nota",
+        link_preview: {
+          url: "https://ejemplo.test/nota",
+          title: "Nota cargada",
+          description: null,
+          site_name: "Ejemplo",
+          image_url: null,
+        },
+      }),
+    ]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const card = await screen.findByRole("link", {
+      name: "Abrir enlace: Nota cargada (se abre en una pestaña nueva)",
+    });
+    expect(card).toHaveAttribute("href", "https://ejemplo.test/nota");
+    expect(card).toHaveAttribute("rel", "noopener noreferrer nofollow");
+
+    const oldBubble = document.getElementById("message-43")!;
+    expect(within(oldBubble).queryByRole("link", { name: /Abrir enlace:/ })).not.toBeInTheDocument();
+    // El enlace del texto sigue siendo un enlace seguro e independiente de la tarjeta.
+    const article = document.getElementById("message-44")!;
+    const textLink = within(article).getByRole("link", { name: "https://ejemplo.test/nota" });
+    expect(textLink).toHaveAttribute("rel", "noopener noreferrer nofollow");
+  });
+
+  it("conserva link_preview en un mensaje entrante por message.sent", async () => {
+    const { echo, handlers } = makeEchoMock();
+    mocks.echo.mockReturnValue(echo);
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await waitFor(() => expect(handlers.has("conversation.10:.message.sent")).toBe(true));
+
+    act(() => handlers.get("conversation.10:.message.sent")?.({
+      message: sampleMessage({
+        id: 45,
+        content: "https://ejemplo.test/entrante",
+        link_preview: {
+          url: "https://ejemplo.test/entrante",
+          title: "Entrante",
+          description: null,
+          site_name: null,
+          image_url: null,
+        },
+      }),
+    }));
+
+    expect(await screen.findByRole("link", {
+      name: "Abrir enlace: Entrante (se abre en una pestaña nueva)",
+    })).toHaveAttribute("href", "https://ejemplo.test/entrante");
   });
 });

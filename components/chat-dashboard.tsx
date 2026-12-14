@@ -1,7 +1,7 @@
 "use client";
 
-import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowLeft, Check, CircleUserRound, Download, FilePlus2, ImagePlus, MessageCircle, Pin, PinOff, Search, Send, Trash2, Users, Volume2, VolumeX, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,8 @@ import { useEcho } from "@/hooks/useEcho";
 import { useStore } from "@/hooks/store";
 import type { Chat, ChatParticipant, GroupProfile, UserSearchResult } from "@/interfaces/ChatInterface";
 import type { Message, MessageMention, MessageReaction, ReactionEmoji, SendMessageResponse } from "@/interfaces/MessageInterface";
+import { normalizeLinkPreview } from "@/lib/link-preview";
+import { renderMessageContent } from "@/lib/message-content";
 import { applyReactionEvent, toggleReactionOptimistically } from "@/lib/reactions";
 import { ATTACHMENT_ACCEPT, validateAttachment, withDerivedAttachmentName } from "@/lib/uploads";
 import {
@@ -37,6 +39,7 @@ import AudioAttachment from "./audio-attachment";
 import MediaAttachment from "./media-attachment";
 import AudioRecorder from "./audio-recorder";
 import GroupProfilePanel from "./group-profile-panel";
+import LinkPreviewCard from "./link-preview-card";
 import { MessageReactionChips, ReactionPicker } from "./message-reactions";
 import ProfileView from "./profile-view";
 import { ThemeToggle } from "./theme-toggle";
@@ -207,45 +210,6 @@ function mentionIdsStillPresent(text: string, mentions: MessageMention[]): numbe
     .map((mention) => mention.id);
 }
 
-// Resalta únicamente las menciones guardadas usando nodos de texto. Nunca se
-// interpreta HTML del usuario. Se recorre con `matchAll` para preservar el
-// separador anterior a la mención dentro del texto renderizado.
-function renderMessageContent(content: string, mentions: MessageMention[] | undefined, own: boolean): ReactNode {
-  const names = [...new Set((mentions ?? []).map((mention) => mention.name).filter(Boolean))]
-    .sort((first, second) => second.length - first.length);
-  if (names.length === 0) return content;
-
-  const pattern = new RegExp(
-    `(^|[^${MENTION_WORD_CHARS}@])(@(?:${names.map(escapeRegExp).join("|")}))(?![${MENTION_WORD_CHARS}])`,
-    "g",
-  );
-  const mentionTexts = new Set(names.map((name) => `@${name}`));
-  const nodes: ReactNode[] = [];
-  let lastIndex = 0;
-  for (const match of content.matchAll(pattern)) {
-    const mention = match[2];
-    if (!mentionTexts.has(mention)) continue;
-    const index = match.index ?? 0;
-    const delimiter = match[1] ?? "";
-    if (index > lastIndex) nodes.push(content.slice(lastIndex, index));
-    if (delimiter) nodes.push(delimiter);
-    nodes.push(
-      <mark
-        key={`mention-${index}`}
-        className={own
-          ? "rounded bg-black/20 px-0.5 font-semibold text-primary-foreground"
-          : "rounded bg-primary/10 px-0.5 font-semibold text-primary dark:bg-primary/20 dark:text-foreground"}
-      >
-        {mention}
-      </mark>,
-    );
-    lastIndex = index + delimiter.length + mention.length;
-  }
-  if (nodes.length === 0) return content;
-  if (lastIndex < content.length) nodes.push(content.slice(lastIndex));
-  return nodes;
-}
-
 export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const { user } = useStore();
   const userId = user?.id;
@@ -311,6 +275,8 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const [transferNotice, setTransferNotice] = useState<string | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  // Primer mensaje recibido mientras se leía historial: separador «mensajes nuevos».
+  const [newMessagesMarker, setNewMessagesMarker] = useState<{ messageId: number; count: number } | null>(null);
   const pendingComposerCaretRef = useRef<number | null>(null);
   // Evita pedir historial de forma concurrente o repetida tras agotarlo.
   const hasMoreHistoryRef = useRef(true);
@@ -474,13 +440,22 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
 
   useEffect(() => {
     const unlock = () => unlockAudio();
+    // El navegador suspende el AudioContext tras inactividad o al ocultar la
+    // pestaña; al volver se reanuda para que el aviso no llegue con retraso.
+    const resume = () => {
+      if (document.visibilityState === "visible") unlockAudio();
+    };
     window.addEventListener("pointerdown", unlock, { once: true });
     window.addEventListener("keydown", unlock, { once: true });
     window.addEventListener("touchstart", unlock, { once: true });
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("focus", resume);
     return () => {
       window.removeEventListener("pointerdown", unlock);
       window.removeEventListener("keydown", unlock);
       window.removeEventListener("touchstart", unlock);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("focus", resume);
     };
   }, []);
 
@@ -521,6 +496,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     }
     autoScrollRef.current = true;
     setAtBottom(true);
+    setNewMessagesMarker(null);
   }, [getMessagesViewport]);
 
   // Carga una página anterior usando el mensaje más antiguo visible como
@@ -633,6 +609,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       const nextAtBottom = distance <= 80;
       autoScrollRef.current = nextAtBottom;
       setAtBottom(nextAtBottom);
+      if (nextAtBottom) setNewMessagesMarker(null);
     };
     // Sólo en un scroll real: al montar no se pide historial automáticamente.
     const handleScroll = () => {
@@ -1267,7 +1244,13 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       const conversationId = Number(event.conversation_id ?? event.message?.conversation_id);
       if (!conversationId) return;
       if (event.message && selectedChat?.id === conversationId) {
-        addIncomingMessage(event.message);
+        const incoming = event.message;
+        addIncomingMessage(incoming);
+        if (incoming.user_id !== userId && !autoScrollRef.current) {
+          setNewMessagesMarker((previous) => previous
+            ? { ...previous, count: previous.count + 1 }
+            : { messageId: incoming.id, count: 1 });
+        }
         if (isActive()) void confirmRead(conversationId);
       }
       // Suena si no estás leyendo esa conversación con la ventana activa o si
@@ -1350,6 +1333,21 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         if (loaded) applyPinnedMessage(selectedChat.id, loaded);
         else void loadChats();
       });
+      // La vista previa llega tras el trabajo asíncrono del backend (spec 011).
+      // Se ignoran eventos de otras conversaciones o de mensajes no cargados.
+      channel.listen(".message.preview", (event: {
+        conversation_id?: number;
+        message_id?: number;
+        link_preview?: unknown;
+      }) => {
+        if (Number(event.conversation_id) !== selectedChat.id) return;
+        const messageId = Number(event.message_id);
+        if (!Number.isInteger(messageId) || messageId <= 0) return;
+        const linkPreview = normalizeLinkPreview(event.link_preview);
+        setMessages((previous) => previous.map((message) => (
+          message.id === messageId ? { ...message, link_preview: linkPreview } : message
+        )));
+      });
       channel.listen(".message.unpinned", (event: {
         conversation_id?: number;
         message_id?: number;
@@ -1399,6 +1397,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           channel.stopListening(".message.reaction");
           channel.stopListening(".message.pinned");
           channel.stopListening(".message.unpinned");
+          channel.stopListening(".message.preview");
         }
         channel.stopListening(".ownership.transfer.accepted");
         echo.leave(`conversation.${conversationId}`);
@@ -1467,12 +1466,12 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     setSearching(true);
     setSearchError(null);
     try {
-      await createChat([person.id, userId]);
-      const updatedChats = await fetchChats();
-      setChats(updatedChats);
-      const conversation = updatedChats.find((chat) => !chat.is_group && chat.participants.some((participant) => participant.id === person.id));
-      if (conversation) await loadConversation(conversation);
-      else setSearchError("La conversación se creó, pero no apareció en la lista. Actualiza para volver a intentarlo.");
+      // La lista oculta conversaciones vacías, así que abrimos directamente la
+      // conversación creada por el backend; aparecerá en la lista al primer mensaje.
+      const created = await createChat([person.id, userId]);
+      setSearch("");
+      await loadConversation(created);
+      void loadChats();
     } catch (requestError) {
       setSearchError(errorMessage(requestError));
     } finally { setSearching(false); }
@@ -1535,6 +1534,8 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       setComposer(""); setSelectedFile(null); setReplyTo(null); setUploadProgress(null);
       setSelectedMentions([]); setMentionTrigger(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
+      // Al primer mensaje el chat deja de estar vacío y debe aparecer en la lista.
+      void loadChats();
     } catch (requestError) {
       setComposerError(errorMessage(requestError));
       setUploadProgress(null);
@@ -1570,6 +1571,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       setUploadProgress(null);
       setSelectedMentions([]);
       setMentionTrigger(null);
+      void loadChats();
     } catch (requestError) {
       setComposerError(errorMessage(requestError));
       setUploadProgress(null);
@@ -1918,7 +1920,20 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 const quotedAuthor = quoted?.user?.name ?? message.reply_to?.user?.name ?? "Participante";
                 const quotedText = quoted?.content ?? message.reply_to?.excerpt ?? "";
                 const quoteAvailable = Boolean(quoted || message.reply_to);
-                return <article id={`message-${message.id}`} key={message.id} className={`group flex ${own ? "justify-end" : "justify-start"}`}>
+                const showNewMarker = newMessagesMarker?.messageId === message.id;
+                return <Fragment key={message.id}>
+                  {showNewMarker && <div role="separator" aria-label="Mensajes nuevos" className="flex items-center gap-3 py-1">
+                    <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
+                    <button
+                      type="button"
+                      onClick={() => scrollMessagesToBottom()}
+                      className="rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                    >
+                      {newMessagesMarker!.count === 1 ? "1 mensaje nuevo" : `${newMessagesMarker!.count} mensajes nuevos`}
+                    </button>
+                    <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
+                  </div>}
+                <article id={`message-${message.id}`} className={`group flex ${own ? "justify-end" : "justify-start"}`}>
                   <div
                     onDoubleClick={(event) => handleBubbleDoubleClick(event, message)}
                     className={`max-w-[88%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${own ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted text-foreground"}`}
@@ -1977,6 +1992,9 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                         </div>
                       );
                     })()}
+                    {message.link_preview && (
+                      <LinkPreviewCard messageId={message.id} preview={message.link_preview} />
+                    )}
                     <MessageReactionChips
                       reactions={message.reactions ?? []}
                       archived={archived}
@@ -2012,21 +2030,34 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                       </div>}
                     </div>
                   </div>
-                </article>;
+                </article>
+                </Fragment>;
               })}
               <div id="messages-end" />
             </div>
           </ScrollArea>
           {!atBottom && messages.length > 0 && (
-            <Button
-              type="button"
-              size="icon"
-              onClick={() => scrollMessagesToBottom("smooth")}
-              aria-label="Ir al último mensaje"
-              className="absolute bottom-3 right-3 z-20 h-11 w-11 rounded-full shadow-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-            >
-              <ArrowDown className="h-5 w-5" />
-            </Button>
+            <div className="absolute bottom-3 right-3 z-20">
+              <Button
+                type="button"
+                size="icon"
+                onClick={() => scrollMessagesToBottom("smooth")}
+                aria-label={newMessagesMarker
+                  ? `Ir al último mensaje (${newMessagesMarker.count} nuevos)`
+                  : "Ir al último mensaje"}
+                className="h-11 w-11 rounded-full shadow-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              >
+                <ArrowDown className="h-5 w-5" />
+              </Button>
+              {newMessagesMarker && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[11px] font-semibold leading-none text-destructive-foreground shadow"
+                >
+                  {newMessagesMarker.count > 99 ? "99+" : newMessagesMarker.count}
+                </span>
+              )}
+            </div>
           )}
           </div>
           {downloadingError && <p role="alert" className="border-t px-4 py-2 text-sm text-destructive">{downloadingError}</p>}

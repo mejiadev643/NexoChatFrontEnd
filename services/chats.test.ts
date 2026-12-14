@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "@/tests/msw";
-import { deleteConversation, fetchChats, fetchGroupProfile, fetchMessages, pinMessage, searchUsers, sendMessage, unpinMessage, uploadGroupAvatar, uploadMessageAttachment } from "@/services/chats";
+import { deleteConversation, fetchChats, fetchGroupProfile, fetchMessagePreviewImage, fetchMessages, pinMessage, searchUsers, sendMessage, unpinMessage, uploadGroupAvatar, uploadMessageAttachment } from "@/services/chats";
 import { addMessageReaction, removeMessageReaction } from "@/services/chats";
 import { uploadProfileAvatar } from "@/services/profile";
 import api from "@/services/network";
@@ -335,6 +335,70 @@ describe("servicios de chats", () => {
     expect(JSON.stringify(chats[0].pinned_message)).not.toContain("+100000000");
     expect(JSON.stringify(chats[0].pinned_message)).not.toContain("/private/local/path");
     expect(chats[1].pinned_message).toBeNull();
+  });
+
+  it("mapea link_preview del mensaje con allowlist y conserva null en mensajes antiguos o inválidos", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", () => HttpResponse.json([
+      {
+        id: 90,
+        conversation_id: 25,
+        user_id: 3,
+        content: "https://ejemplo.test/nota",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        user: { id: 3, name: "Miembro", avatar_url: null },
+        link_preview: {
+          url: "https://ejemplo.test/nota",
+          title: "Nota",
+          description: "Resumen",
+          site_name: "Ejemplo",
+          image_url: "/api/messages/90/preview-image",
+          image_path: "/private/preview.jpg",
+          html: "<b>extra</b>",
+        },
+      },
+      {
+        id: 91,
+        conversation_id: 25,
+        user_id: 3,
+        content: "Mensaje antiguo",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        user: { id: 3, name: "Miembro", avatar_url: null },
+      },
+      {
+        id: 92,
+        conversation_id: 25,
+        user_id: 3,
+        content: "Enlace inválido",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        user: { id: 3, name: "Miembro", avatar_url: null },
+        link_preview: { url: "javascript:alert(1)", title: "Peligro" },
+      },
+    ])));
+
+    const messages = await fetchMessages(25);
+
+    expect(messages[0].link_preview).toEqual({
+      url: "https://ejemplo.test/nota",
+      title: "Nota",
+      description: "Resumen",
+      site_name: "Ejemplo",
+      image_url: "/api/messages/90/preview-image",
+    });
+    expect(JSON.stringify(messages[0].link_preview)).not.toContain("image_path");
+    expect(JSON.stringify(messages[0].link_preview)).not.toContain("<b>");
+    expect(messages[1].link_preview).toBeNull();
+    expect(messages[2].link_preview).toBeNull();
+  });
+
+  it("descarga la imagen de vista previa como blob desde el endpoint autenticado", async () => {
+    const blob = new Blob(["imagen"], { type: "image/png" });
+    const get = vi.spyOn(api, "get").mockResolvedValueOnce({ data: blob } as never);
+
+    await expect(fetchMessagePreviewImage(44)).resolves.toBe(blob);
+    expect(get).toHaveBeenCalledWith("/api/messages/44/preview-image", { responseType: "blob" });
   });
 
   it("elimina la conversación con DELETE sin cuerpo y acepta el 204", async () => {

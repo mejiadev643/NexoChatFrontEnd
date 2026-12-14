@@ -6,6 +6,7 @@ import type {
   ReactionEmoji,
   SendMessageResponse,
 } from "@/interfaces/MessageInterface";
+import { normalizeLinkPreview } from "@/lib/link-preview";
 import { normalizeReactions } from "@/lib/reactions";
 import api from "./network";
 
@@ -103,6 +104,7 @@ export function safeMessage(message: Message): Message {
     attachment: message.attachment ?? null,
     reactions: normalizeReactions(message.reactions),
     mentions: normalizeMentions(message.mentions),
+    link_preview: normalizeLinkPreview(message.link_preview),
   };
 }
 
@@ -210,6 +212,13 @@ export async function uploadMessageAttachment(
 
 export async function downloadMessageAttachment(messageId: number): Promise<Blob> {
   const response = await api.get<Blob>(`/api/messages/${messageId}/attachment`, { responseType: "blob" });
+  return response.data;
+}
+
+// Imagen de la vista previa: siempre por el endpoint autenticado (spec 011) y
+// como blob, igual que los adjuntos; nunca se usa la URL remota del sitio.
+export async function fetchMessagePreviewImage(messageId: number): Promise<Blob> {
+  const response = await api.get<Blob>(`/api/messages/${messageId}/preview-image`, { responseType: "blob" });
   return response.data;
 }
 
