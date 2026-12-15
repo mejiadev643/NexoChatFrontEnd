@@ -2,7 +2,7 @@
 
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, Download, Eye, FilePlus2, ImagePlus, Pin, PinOff, Send, Sticker as StickerIcon, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, Download, Eye, FilePlus2, ImagePlus, Lock, Pin, PinOff, Plus, Send, Sticker as StickerIcon, Trash2, Users, X } from "lucide-react";
 import AppIcon from "./app-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -199,6 +199,20 @@ function uniqueMessages(messages: Message[]): Message[] {
   const byId = new Map<number, Message>();
   messages.forEach((message) => byId.set(message.id, safeMessage(message)));
   return [...byId.values()].sort((first, second) => first.id - second.id);
+}
+
+function formatChatTime(iso?: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return "Ayer";
+  return date.toLocaleDateString([], { day: "2-digit", month: "2-digit" });
 }
 
 function formatBytes(bytes: number): string {
@@ -2180,47 +2194,73 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
 
   return (
     <main className="flex h-[100dvh] min-h-0 overflow-hidden bg-background">
-      <aside className={`w-full flex-col border-r bg-card md:flex md:w-80 md:flex-shrink-0 ${selectedChat ? "hidden" : "flex"}`} aria-label="Conversaciones">
-        <header className="border-b p-4">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5"><AppIcon name="home" className="h-9 w-9" /><div><p className="text-sm text-muted-foreground">Mensajería privada</p><h1 className="text-xl font-semibold">NexoChat</h1></div></div>
-            <div className="flex gap-1">
-              <ThemeToggle />
-              <Button type="button" variant="ghost" size="icon" onClick={toggleSound} aria-pressed={soundEnabled} aria-label={soundEnabled ? "Silenciar sonido de notificaciones" : "Activar sonido de notificaciones"}>
-                <span className="relative inline-flex">
-                  <AppIcon name="notificacion" className={`h-5 w-5 ${soundEnabled ? "" : "opacity-50"}`} />
-                  {!soundEnabled && <span aria-hidden="true" className="absolute left-1/2 top-1/2 h-[2px] w-6 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded bg-current" />}
-                </span>
-              </Button>
-              <Button type="button" variant="outline" size="icon" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }} aria-label="Crear grupo"><AppIcon name="grupo" className="h-5 w-5" /></Button>
-              <Button type="button" variant="ghost" size="icon" onClick={() => setView("profile")} aria-label="Abrir perfil"><AppIcon name="perfil" className="h-5 w-5" /></Button>
+      <aside className={`w-full flex-col border-r border-border/70 bg-card md:flex md:w-80 md:flex-shrink-0 ${selectedChat ? "hidden" : "flex"}`} aria-label="Conversaciones">
+        <header className="space-y-4 border-b border-border/60 px-4 pb-4 pt-5">
+          <div className="flex items-center gap-3">
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-primary/10">
+              <AppIcon name="home" className="h-7 w-7" />
+            </span>
+            <div className="min-w-0">
+              <h1 className="text-xl font-semibold leading-tight">NexoChat</h1>
+              <span className="mt-0.5 inline-flex rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">Mensajería privada</span>
             </div>
           </div>
-          <label className="sr-only" htmlFor="chat-search">Buscar personas por nombre o correo</label>
-          <div className="relative"><AppIcon name="buscar" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" /><Input id="chat-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar personas" className="pl-9" autoComplete="off" /></div>
-          <p className="mt-2 text-xs text-muted-foreground">La búsqueda acepta nombre o correo. En resultados sólo se muestra el nombre, la foto y el estado.</p>
+          <div className="flex items-center justify-around gap-1 rounded-full border border-border/70 bg-muted/40 p-1">
+            <ThemeToggle className="h-9 w-9 rounded-full" />
+            <Button type="button" variant="ghost" size="icon" className="h-9 w-9 rounded-full" onClick={toggleSound} aria-pressed={soundEnabled} aria-label={soundEnabled ? "Silenciar sonido de notificaciones" : "Activar sonido de notificaciones"}>
+              <span className="relative inline-flex">
+                <AppIcon name="notificacion" className={`h-5 w-5 ${soundEnabled ? "" : "opacity-50"}`} />
+                {!soundEnabled && <span aria-hidden="true" className="absolute left-1/2 top-1/2 h-[2px] w-6 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded bg-current" />}
+              </span>
+            </Button>
+            <Button type="button" variant="ghost" size="icon" className="h-9 w-9 rounded-full" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }} aria-label="Nuevo grupo"><AppIcon name="grupo" className="h-5 w-5" /></Button>
+            <Button type="button" variant="ghost" size="icon" className="h-9 w-9 rounded-full" onClick={() => setView("profile")} aria-label="Abrir perfil"><AppIcon name="perfil" className="h-5 w-5" /></Button>
+          </div>
+          <div>
+            <label className="sr-only" htmlFor="chat-search">Buscar personas por nombre o correo</label>
+            <div className="relative">
+              <AppIcon name="buscar" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" />
+              <Input id="chat-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar personas o mensajes…" className="h-10 rounded-full border-border/70 bg-muted/40 pl-9" autoComplete="off" />
+            </div>
+            <p className="sr-only">La búsqueda acepta nombre o correo. En resultados sólo se muestra el nombre, la foto y el estado.</p>
+          </div>
         </header>
         {!connected && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Sin conexión en tiempo real. Se actualizará al reconectar.</p>}
-        {search.trim() ? <div className="min-h-0 flex-1 overflow-y-auto p-2" aria-live="polite">
+        {search.trim() ? <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2" aria-live="polite">
           {searching && <p role="status" className="p-3 text-sm text-muted-foreground">Buscando…</p>}
           {searchError && <div className="p-3"><p role="alert" className="text-sm">{searchError}</p><Button variant="link" onClick={() => setSearch(`${search} `)}>Reintentar búsqueda</Button></div>}
           {!searching && !searchError && searchResults.length === 0 && <p className="p-3 text-sm text-muted-foreground">No encontramos personas con esa búsqueda.</p>}
-          <ul className="space-y-1">{searchResults.map((person) => <li key={person.id}><button type="button" className="flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => void selectPerson(person)}>
+          <ul className="divide-y divide-border/50">{searchResults.map((person) => <li key={person.id}><button type="button" className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => void selectPerson(person)}>
             <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-11 w-11" fallback={person.name.slice(0, 1)} />
-            <span className="min-w-0 flex-1"><span className="block truncate font-medium">{person.name}</span><span className="block text-xs text-muted-foreground">{presenceText(isPersonOnline(person)) || "Estado no disponible"}</span></span>
+            <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{person.name}</span><span className="mt-0.5 block text-xs text-muted-foreground">{presenceText(isPersonOnline(person)) || "Estado no disponible"}</span></span>
           </button></li>)}</ul>
-        </div> : <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        </div> : <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           {loadingChats && <p role="status" className="p-3 text-sm text-muted-foreground">Cargando conversaciones…</p>}
           {chatsError && <div className="p-3"><p role="alert" className="text-sm">{chatsError}</p><Button variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar</Button></div>}
-          {!loadingChats && !chatsError && chats.length === 0 && <div className="p-5 text-center"><AppIcon name="conversacion" className="mx-auto mb-3 h-10 w-10" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
-          <ul className="space-y-1">{chats.map((chat) => {
+          {!loadingChats && !chatsError && chats.length === 0 && <div className="px-4 py-10 text-center"><AppIcon name="conversacion" className="mx-auto mb-3 h-11 w-11" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
+          <ul className="divide-y divide-border/50">{chats.map((chat) => {
             const other = chat.participants.find((person) => person.id !== userId);
             const title = chat.name ?? other?.name ?? "Conversación";
-            return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-lg p-3 text-left hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted" : ""}`}>
+            const preview = chat.latest_message?.view_once ? "Mensaje de una sola vez" : chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))));
+            const time = formatChatTime(chat.latest_message?.created_at);
+            return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted/80" : ""}`}>
               <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <AppIcon name="grupo" className="h-6 w-6" /> : title.slice(0, 1)} />
-              <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="truncate font-medium">{title}</span>{chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`}>{chat.unread_count}</Badge>}</span><span className="block truncate text-sm text-muted-foreground">{chat.latest_message?.view_once ? "Mensaje de una sola vez" : chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))))}</span></span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-baseline justify-between gap-2">
+                  <span className="truncate text-sm font-semibold">{title}</span>
+                  {time && <span className="shrink-0 text-[11px] text-muted-foreground">{time}</span>}
+                </span>
+                <span className="mt-0.5 flex items-center justify-between gap-2">
+                  <span className="block min-w-0 flex-1 truncate text-xs text-muted-foreground">{preview}</span>
+                  {chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`} className="h-5 min-w-5 justify-center rounded-full px-1.5 text-[11px]">{chat.unread_count}</Badge>}
+                </span>
+              </span>
             </button></li>;
           })}</ul>
+        </div>}
+        {user && <div className="mt-auto flex items-center gap-3 border-t border-border/60 px-4 py-3">
+          <ProtectedAvatar scope="user" resourceId={user.id} avatarUrl={user.avatar_url} className="h-9 w-9" fallback={user.name.slice(0, 1)} />
+          <div className="min-w-0"><p className="truncate text-sm font-medium">{user.name}</p><p className="text-xs text-muted-foreground">Tu cuenta</p></div>
         </div>}
       </aside>
 
@@ -2731,7 +2771,25 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               <Button type="submit" size="icon" aria-label="Enviar mensaje" disabled={sending || (!composer.trim() && !selectedFile)}><Send className="h-4 w-4" /></Button>
             </div>
           </form>}
-        </> : <div className="hidden flex-1 flex-col items-center justify-center p-8 text-center md:flex"><AppIcon name="mensaje" className="mb-4 h-16 w-16" /><h2 className="text-lg font-semibold">Tus conversaciones, en privado</h2><p className="mt-2 max-w-sm text-sm text-muted-foreground">Selecciona un chat o busca a una persona para comenzar.</p></div>}
+        </> : <div className="relative flex flex-1 flex-col items-center justify-center p-8 text-center">
+          <span className="absolute top-4 hidden items-center gap-1.5 rounded-full border border-border/60 bg-card/60 px-3 py-1 text-xs text-muted-foreground sm:inline-flex">
+            <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Servidor privado
+          </span>
+          <AppIcon name="mensaje" className="mb-5 h-20 w-20" />
+          <h2 className="text-2xl font-semibold">Tus conversaciones, en privado</h2>
+          <p className="mt-2 max-w-sm text-sm text-muted-foreground">Selecciona un chat de la lista o busca a una persona para empezar a conversar.</p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Button type="button" onClick={() => { setSelectedChat(null); window.requestAnimationFrame(() => document.getElementById("chat-search")?.focus()); }}>
+              <Plus className="mr-1.5 h-4 w-4" aria-hidden="true" /> Nueva conversación
+            </Button>
+            <Button type="button" variant="outline" onClick={() => { setNewGroupOpen(true); setGroupCreateError(null); }}>
+              <Users className="mr-1.5 h-4 w-4" aria-hidden="true" /> Crear grupo
+            </Button>
+          </div>
+          <span className="absolute bottom-4 hidden items-center gap-1.5 rounded-full border border-border/60 bg-card/60 px-3 py-1 text-xs text-muted-foreground sm:inline-flex">
+            <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Mensajes cifrados en la base de datos
+          </span>
+        </div>}
       </section>
 
       {groupPanelOpen && selectedChat?.is_group && userId !== undefined && <GroupProfilePanel chat={selectedChat} userId={userId} refreshKey={transferVersion} onClose={() => setGroupPanelOpen(false)} onUpdated={(updated) => {
