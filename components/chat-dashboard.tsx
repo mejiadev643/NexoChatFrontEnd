@@ -201,6 +201,24 @@ function uniqueMessages(messages: Message[]): Message[] {
   return [...byId.values()].sort((first, second) => first.id - second.id);
 }
 
+function chatPreviewText(
+  message: { content?: string | null; type?: string | null; view_once?: boolean; sticker?: unknown } | null | undefined,
+  fallback: string,
+): string {
+  if (!message) return fallback;
+  if (message.view_once) return "Mensaje de una sola vez";
+  const content = message.content?.trim();
+  if (content) return content;
+  if (message.sticker || message.type === "sticker") return "Sticker";
+  switch (message.type) {
+    case "image": return "Imagen";
+    case "video": return "Vídeo";
+    case "audio": return "Audio";
+    case "file": return "Documento";
+    default: return fallback;
+  }
+}
+
 function formatChatTime(iso?: string | null): string {
   if (!iso) return "";
   const date = new Date(iso);
@@ -1316,12 +1334,17 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       const updated = await editMessage(message.id, content);
       if (updated?.id) {
         setMessages((previous) => previous.map((item) => item.id === message.id ? updated : item));
-        setChats((previous) => previous.map((chat) => (
-          chat.pinned_message?.id === updated.id ? { ...chat, pinned_message: updated } : chat
-        )));
-        setSelectedChat((current) => (
-          current?.pinned_message?.id === updated.id ? { ...current, pinned_message: updated } : current
-        ));
+        // El último mensaje y el fijado también se actualizan (preview incluida).
+        const applyEdit = (chat: Chat): Chat => {
+          const nextLatest = chat.latest_message?.id === updated.id
+            ? { ...chat.latest_message, content: updated.content, edited_at: updated.edited_at ?? null }
+            : chat.latest_message;
+          const nextPinned = chat.pinned_message?.id === updated.id ? updated : chat.pinned_message;
+          if (nextLatest === chat.latest_message && nextPinned === chat.pinned_message) return chat;
+          return { ...chat, latest_message: nextLatest, pinned_message: nextPinned };
+        };
+        setChats((previous) => previous.map(applyEdit));
+        setSelectedChat((current) => (current ? applyEdit(current) : current));
       }
       setEditingId(null);
       setEditDraft("");
@@ -1704,6 +1727,13 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
             ? { ...message, content: event.content as string, edited_at: editedAt }
             : message
         )));
+        const applyEditedPreview = (chat: Chat): Chat => (
+          chat.latest_message?.id === messageId
+            ? { ...chat, latest_message: { ...chat.latest_message, content: event.content as string, edited_at: editedAt } }
+            : chat
+        );
+        setChats((previous) => previous.map(applyEditedPreview));
+        setSelectedChat((current) => (current ? applyEditedPreview(current) : current));
       });
       // Aviso de visualización: para el autor marca «Visto» en su tarjeta. El
       // evento no identifica al lector, así que no se aplica a mensajes ajenos
@@ -2241,7 +2271,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           <ul className="divide-y divide-border/50">{chats.map((chat) => {
             const other = chat.participants.find((person) => person.id !== userId);
             const title = chat.name ?? other?.name ?? "Conversación";
-            const preview = chat.latest_message?.view_once ? "Mensaje de una sola vez" : chat.latest_message?.sticker ? "Sticker" : (chat.latest_message?.content ?? (chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other))));
+            const preview = chatPreviewText(chat.latest_message, chat.is_group ? `${chat.participants.length} participantes` : presenceText(isPersonOnline(other)));
             const time = formatChatTime(chat.latest_message?.created_at);
             return <li key={chat.id}><button type="button" onClick={() => void loadConversation(chat)} aria-current={selectedChat?.id === chat.id ? "page" : undefined} className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selectedChat?.id === chat.id ? "bg-muted/80" : ""}`}>
               <ProtectedAvatar scope={chat.is_group ? "conversation" : "user"} resourceId={chat.is_group ? chat.id : other?.id ?? chat.id} avatarUrl={chat.is_group ? chat.avatar_url : other?.avatar_url} className="h-11 w-11" fallback={chat.is_group ? <AppIcon name="grupo" className="h-6 w-6" /> : title.slice(0, 1)} />
@@ -2365,7 +2395,6 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 const own = message.user_id === userId;
                 const ownerName = message.user?.name ?? "participante";
                 const isViewOnce = message.view_once === true;
-                const editing = editingId === message.id;
                 const canEdit = canEditMessage(message, selectedChat, userId, editNow);
                 const stickerMessage = !isViewOnce && (Boolean(message.sticker) || message.type === "sticker");
                 const viewOnceBusy = viewOnceRevealId === message.id;
@@ -2401,44 +2430,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                     {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${stickerMessage ? "border-primary bg-background/70" : own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
                       {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{quotedText}</span></> : <span>Mensaje citado no disponible</span>}
                     </button>}
-                    {editing ? (
-                      <form onSubmit={(event) => void handleSaveEdit(event, message)} className="space-y-2">
-                        <label className="sr-only" htmlFor={`edit-message-${message.id}`}>Editar mensaje</label>
-                        <textarea
-                          id={`edit-message-${message.id}`}
-                          autoFocus
-                          rows={2}
-                          maxLength={1000}
-                          value={editDraft}
-                          onChange={(event) => setEditDraft(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (event.key !== "Escape") return;
-                            event.preventDefault();
-                            event.stopPropagation();
-                            cancelEdit();
-                          }}
-                          className="w-full resize-none rounded-md border bg-background px-2 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        />
-                        {editError && (
-                          <p role="alert" className="rounded-md bg-background/90 px-2 py-1 text-xs text-destructive">{editError}</p>
-                        )}
-                        <div className="flex justify-end gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-inherit opacity-80 hover:opacity-100"
-                            disabled={editSaving}
-                            onClick={cancelEdit}
-                          >
-                            Cancelar
-                          </Button>
-                          <Button type="submit" variant="secondary" size="sm" className="h-7 px-2" disabled={editSaving}>
-                            {editSaving ? "Guardando…" : "Guardar"}
-                          </Button>
-                        </div>
-                      </form>
-                    ) : isViewOnce ? (
+                    {isViewOnce ? (
                       own ? (
                         <div className="space-y-1 text-sm">
                           <p className="flex items-center gap-2 font-medium">
@@ -2538,8 +2530,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                         )}
                       </>
                     )}
-                    {!editing && (
-                      <>
+                    <>
                         <MessageReactionChips
                           reactions={message.reactions ?? []}
                           archived={archived}
@@ -2591,8 +2582,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                             <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>Responder</Button>
                           </div>}
                         </div>
-                      </>
-                    )}
+                    </>
                   </div>
                 </article>
                 </Fragment>;
@@ -2792,7 +2782,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         </div>}
       </section>
 
-      {groupPanelOpen && selectedChat?.is_group && userId !== undefined && <GroupProfilePanel chat={selectedChat} userId={userId} refreshKey={transferVersion} onClose={() => setGroupPanelOpen(false)} onUpdated={(updated) => {
+      {groupPanelOpen && selectedChat?.is_group && userId !== undefined && <GroupProfilePanel chat={selectedChat} userId={userId} refreshKey={transferVersion} isOnline={isPersonOnline} onClose={() => setGroupPanelOpen(false)} onUpdated={(updated) => {
         // El perfil grupal no trae unread_count/latest_message; fusionar evita perderlos.
         applyPendingTransferProfile(updated);
         setSelectedChat((current) => current?.id === updated.id ? mergeGroupProfile(current, updated) : current);
@@ -2834,6 +2824,56 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           onClose={closeViewOnceModal}
         />
       )}
+
+      {editingId !== null && (() => {
+        const target = messages.find((message) => message.id === editingId);
+        if (!target) return null;
+        return (
+          <div
+            className="fixed inset-0 z-[75] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+            role="presentation"
+            onMouseDown={(event) => { if (event.target === event.currentTarget) cancelEdit(); }}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <form
+              role="dialog"
+              aria-modal="true"
+              aria-label="Edición de mensaje"
+              onSubmit={(event) => void handleSaveEdit(event, target)}
+              className="w-full max-w-lg rounded-2xl border bg-card p-5 shadow-2xl"
+            >
+              <header className="mb-4 flex items-center justify-between gap-3">
+                <h2 className="text-lg font-semibold">Editar mensaje</h2>
+                <Button type="button" variant="ghost" size="icon" onClick={cancelEdit} aria-label="Cerrar edición">
+                  <X className="h-5 w-5" aria-hidden="true" />
+                </Button>
+              </header>
+              <label htmlFor="edit-message-input" className="sr-only">Editar mensaje</label>
+              <textarea
+                id="edit-message-input"
+                autoFocus
+                rows={4}
+                maxLength={1000}
+                value={editDraft}
+                onChange={(event) => { setEditDraft(event.target.value); if (editError) setEditError(null); }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  cancelEdit();
+                }}
+                className="w-full resize-none rounded-xl border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+              <div className="mt-1 flex justify-end text-xs text-muted-foreground">{editDraft.length}/1000</div>
+              {editError && <p role="alert" className="mt-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-sm text-destructive">{editError}</p>}
+              <div className="mt-4 flex justify-end gap-2">
+                <Button type="button" variant="outline" onClick={cancelEdit} disabled={editSaving}>Cancelar</Button>
+                <Button type="submit" disabled={editSaving || !editDraft.trim()}>{editSaving ? "Guardando…" : "Guardar"}</Button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </main>
   );
 }

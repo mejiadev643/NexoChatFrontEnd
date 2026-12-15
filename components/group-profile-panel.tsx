@@ -27,6 +27,8 @@ interface GroupProfilePanelProps {
   chat: Chat;
   userId: number;
   refreshKey?: number;
+  // Presencia en vivo (canal `online`); si falta, se usa el valor REST.
+  isOnline?: (person: { id: number; is_online?: boolean | null }) => boolean | null;
   onClose: () => void;
   onUpdated: (chat: GroupProfile) => void;
   onArchived: () => void;
@@ -56,7 +58,7 @@ function errorText(error: unknown): string {
   return "No se pudo completar la acción. Comprueba la conexión e inténtalo de nuevo.";
 }
 
-export default function GroupProfilePanel({ chat, userId, refreshKey = 0, onClose, onUpdated, onArchived, onLeft }: GroupProfilePanelProps) {
+export default function GroupProfilePanel({ chat, userId, refreshKey = 0, isOnline, onClose, onUpdated, onArchived, onLeft }: GroupProfilePanelProps) {
   const [profile, setProfile] = useState<GroupProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +78,9 @@ export default function GroupProfilePanel({ chat, userId, refreshKey = 0, onClos
     ? roleOf(profile.participants.find((person) => person.id === userId)!, profile)
     : "member";
   const archived = Boolean(profile?.archived_at);
+  const onlineOf = (person: { id: number; is_online?: boolean | null }) => (
+    isOnline ? isOnline(person) : person.is_online ?? null
+  );
   const canManage = !archived && (role === "creator" || role === "admin");
   const availableSlots = Math.max(0, 100 - (profile?.participants.length ?? 100));
   const pending = profile?.pending_transfer ?? null;
@@ -301,7 +306,7 @@ export default function GroupProfilePanel({ chat, userId, refreshKey = 0, onClos
                 const mayManagePerson = canManage && person.id !== profile.created_by && (role === "creator" || personRole === "member");
                 return <li key={person.id} className="flex flex-wrap items-center gap-3 p-3">
                   <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-10 w-10" fallback={person.name.slice(0, 1)} />
-                  <div className="min-w-0 flex-1"><p className="truncate font-medium">{person.name}{person.id === userId ? " (tú)" : ""}</p><p className="text-xs text-muted-foreground">{roleLabel(personRole)}{presenceText(person.is_online) ? ` · ${presenceText(person.is_online)}` : ""}</p></div>
+                  <div className="min-w-0 flex-1"><p className="truncate font-medium">{person.name}{person.id === userId ? " (tú)" : ""}</p><p className="text-xs text-muted-foreground">{roleLabel(personRole)}{presenceText(onlineOf(person)) ? ` · ${presenceText(onlineOf(person))}` : ""}</p></div>
                   {role === "creator" && !pending && person.id !== profile.created_by && !archived && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void transfer(person)}>Proponer transferencia</Button>}
                   {mayManagePerson && <div className="flex flex-wrap gap-2">
                     {role === "creator" && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void changeRole(person, personRole === "admin" ? "member" : "admin")}>{personRole === "admin" ? "Hacer miembro" : "Hacer admin"}</Button>}
@@ -324,7 +329,7 @@ export default function GroupProfilePanel({ chat, userId, refreshKey = 0, onClos
                 return <li key={person.id} className="flex items-center gap-3 p-2">
                   <input id={`group-person-${person.id}`} type="checkbox" checked={checked} disabled={disabled || busy} onChange={() => togglePerson(person.id)} className="h-4 w-4 accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2" />
                   <label htmlFor={`group-person-${person.id}`} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
-                    <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-8 w-8" fallback={person.name.slice(0, 1)} /><span className="truncate">{person.name}{presenceText(person.is_online) ? <span className="ml-2 text-xs text-muted-foreground">{presenceText(person.is_online)}</span> : null}</span>
+                    <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-8 w-8" fallback={person.name.slice(0, 1)} /><span className="truncate">{person.name}{presenceText(onlineOf(person)) ? <span className="ml-2 text-xs text-muted-foreground">{presenceText(onlineOf(person))}</span> : null}</span>
                   </label>
                 </li>;
               })}

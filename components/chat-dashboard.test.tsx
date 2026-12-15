@@ -414,6 +414,32 @@ describe("panel de conversaciones", () => {
     expect(within(chatHeader as HTMLElement).queryByText("En línea")).not.toBeInTheDocument();
   });
 
+  it("muestra en el perfil del grupo la presencia en vivo del canal", async () => {
+    const { echo, presenceHandlers } = makeEchoMock();
+    const profile = {
+      ...groupChat,
+      created_by: 1,
+      pending_transfer: null,
+      participants: groupChat.participants.map((person) => ({ ...person, role: person.id === 1 ? "creator" : "member", is_online: false })),
+    };
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.profile.mockResolvedValue(profile);
+    mocks.echo.mockReturnValue(echo);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await waitFor(() => expect(presenceHandlers.has("here")).toBe(true));
+    act(() => presenceHandlers.get("here")?.([{ id: 1, name: "Cuenta" }, { id: 8, name: "Ana Prueba" }]));
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    await user.click(await screen.findByRole("button", { name: "Ver grupo" }));
+
+    const panel = await screen.findByRole("dialog", { name: "Perfil del grupo" });
+    const anaRow = (await within(panel).findByText("Ana Prueba")).closest("li")!;
+    expect(within(anaRow).getByText(/Miembro · En línea/)).toBeInTheDocument();
+    const albaRow = within(panel).getByText("Alba Ruiz").closest("li")!;
+    expect(within(albaRow).getByText(/Miembro · Desconectado/)).toBeInTheDocument();
+  });
+
   it("reconcilia los contadores desde message.read del canal privado del usuario", async () => {
     const handlers = new Map<string, (event: any) => void>();
     const connectionHandlers = new Map<string, () => void>();
@@ -3295,6 +3321,47 @@ describe("panel de conversaciones", () => {
     expect(screen.getByText("editado")).toHaveAttribute("title", expect.stringContaining("Editado"));
   });
 
+  it("actualiza la vista previa de la lista al editar el último mensaje y usa un modal", async () => {
+    const createdAt = new Date(Date.now() - 30_000).toISOString();
+    const ownMessage = sampleMessage({
+      id: 44,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "Texto original",
+      created_at: createdAt,
+    });
+    const chatWithLatest = {
+      ...directChat,
+      latest_message: {
+        id: 44, conversation_id: 10, user_id: 1, content: "Texto original", type: "text", created_at: createdAt,
+      },
+    };
+    mocks.fetchChats.mockResolvedValue([chatWithLatest]);
+    mocks.fetchMessages.mockResolvedValue([ownMessage]);
+    mocks.editMessage.mockResolvedValue({
+      ...ownMessage,
+      content: "Texto nuevo del último",
+      edited_at: "2026-12-14T12:05:00.000Z",
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findAllByText("Texto original");
+    await user.click(screen.getByRole("button", { name: "Editar mensaje de Cuenta" }));
+    expect(screen.getByRole("dialog", { name: "Edición de mensaje" })).toBeInTheDocument();
+
+    const editor = screen.getByLabelText("Editar mensaje") as HTMLTextAreaElement;
+    await user.clear(editor);
+    await user.type(editor, "Texto nuevo del último");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+
+    await waitFor(() => expect(mocks.editMessage).toHaveBeenCalledWith(44, "Texto nuevo del último"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edición de mensaje" })).not.toBeInTheDocument());
+    // El mensaje y la vista previa de la lista muestran el texto actualizado.
+    expect(screen.getAllByText("Texto nuevo del último").length).toBeGreaterThanOrEqual(2);
+  });
+
   it("muestra un error accesible si editar responde 422 fuera de plazo y permite cancelar", async () => {
     const createdAt = new Date(Date.now() - 30_000).toISOString();
     const ownMessage = sampleMessage({
@@ -3639,5 +3706,30 @@ describe("panel de conversaciones", () => {
       expect(group.contains(button)).toBe(true);
     }
     expect(screen.getByRole("button", { name: "Ver una sola vez" })).toBeInTheDocument();
+  });
+
+  it("muestra una etiqueta de tipo en la vista previa cuando el último mensaje no tiene texto", async () => {
+    const base = { ...directChat, participants: [{ id: 1, name: "Cuenta", avatar_url: null }, { id: 8, name: "Ana Prueba", avatar_url: null }] };
+    const makeChat = (id: number, name: string, latest: Record<string, unknown>) => ({
+      ...base,
+      id,
+      name,
+      participants: [{ id: 1, name: "Cuenta", avatar_url: null }, { id: 8, name, avatar_url: null }],
+      latest_message: { id: id * 10, conversation_id: id, user_id: 8, content: "", type: "text", created_at: "2026-01-02T00:00:00Z", ...latest },
+    });
+    mocks.fetchChats.mockResolvedValue([
+      makeChat(41, "Chat Imagen", { type: "image" }),
+      makeChat(42, "Chat Video", { type: "video" }),
+      makeChat(43, "Chat Audio", { type: "audio" }),
+      makeChat(44, "Chat Documento", { type: "file" }),
+      makeChat(45, "Chat Sticker", { type: "sticker", sticker: { id: 3, image_url: "/api/stickers/3/image", width: 512, height: 512 } }),
+    ]);
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    expect(await screen.findByText("Imagen")).toBeInTheDocument();
+    expect(screen.getByText("Vídeo")).toBeInTheDocument();
+    expect(screen.getByText("Audio")).toBeInTheDocument();
+    expect(screen.getByText("Documento")).toBeInTheDocument();
+    expect(screen.getByText("Sticker")).toBeInTheDocument();
   });
 });

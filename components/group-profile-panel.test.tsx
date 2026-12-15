@@ -80,6 +80,29 @@ beforeEach(() => {
 });
 
 describe("perfil y gestión de grupos", () => {
+  it("muestra la presencia en vivo recibida por prop por encima del valor REST", async () => {
+    const profile = {
+      ...baseProfile,
+      participants: baseProfile.participants.map((person) => ({ ...person, is_online: false })),
+    };
+    mocks.fetch.mockResolvedValue(profile);
+    const chat = chatFor(profile, 1);
+    render(<GroupProfilePanel
+      chat={chat}
+      userId={1}
+      isOnline={(person) => person.id === 2}
+      onClose={vi.fn()}
+      onUpdated={vi.fn()}
+      onArchived={vi.fn()}
+      onLeft={vi.fn()}
+    />);
+
+    const adminRow = (await screen.findByText("Admin")).closest("li")!;
+    expect(within(adminRow).getByText(/Administrador · En línea/)).toBeInTheDocument();
+    const memberRow = screen.getByText("Miembro").closest("li")!;
+    expect(within(memberRow).getByText(/Miembro · Desconectado/)).toBeInTheDocument();
+  });
+
   it("muestra sólo nombre/rol y deja la transferencia pendiente sin cambiar roles", async () => {
     const user = userEvent.setup();
     renderPanel(baseProfile, 1);
