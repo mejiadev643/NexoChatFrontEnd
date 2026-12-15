@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applyReactionEvent,
+  flagEmojiCode,
+  getFlagImage,
   isValidReactionEmoji,
   normalizeReactions,
   toggleReactionOptimistically,
@@ -134,5 +136,15 @@ describe("reacciones", () => {
       { emoji: "🚀", count: 2, reacted_by_me: false },
       { emoji: "🍕", count: 1, reacted_by_me: true },
     ]);
+  });
+
+  it("resuelve banderas soportadas a su SVG local y deja el resto como texto", () => {
+    expect(flagEmojiCode("🇪🇸")).toBe("es");
+    expect(getFlagImage("🇪🇸")).toEqual({ code: "es", src: "/flags/es.svg", label: "Bandera de España" });
+    expect(getFlagImage("🇲🇽")).toEqual({ code: "mx", src: "/flags/mx.svg", label: "Bandera de México" });
+    // Bandera no incluida en el catálogo local: se mantiene como emoji.
+    expect(getFlagImage("🇵🇱")).toBeNull();
+    expect(getFlagImage("😀")).toBeNull();
+    expect(getFlagImage("👨‍👩‍👧‍👦")).toBeNull();
   });
 });

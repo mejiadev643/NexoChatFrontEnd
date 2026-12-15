@@ -23,6 +23,27 @@ describe("selector de reacciones", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
+  it("incluye categorías de animales y banderas de países en el panel ampliado", async () => {
+    const onSelect = vi.fn();
+    const user = userEvent.setup();
+    render(<ReactionPicker ownerName="Ana" disabled={false} onSelect={onSelect} />);
+
+    await user.click(screen.getByRole("button", { name: "Reaccionar a mensaje de Ana" }));
+    await user.click(screen.getByRole("button", { name: "Más emojis" }));
+
+    expect(screen.getByText("Animales")).toBeInTheDocument();
+    expect(screen.getByText("Banderas")).toBeInTheDocument();
+    const spainButton = screen.getByRole("button", { name: "Reaccionar con 🇪🇸" });
+    expect(spainButton.querySelector("img")).toHaveAttribute("src", "/flags/es.svg");
+    await user.click(screen.getByRole("button", { name: "Reaccionar con 🐢" }));
+    expect(onSelect).toHaveBeenCalledWith("🐢");
+
+    await user.click(screen.getByRole("button", { name: "Reaccionar a mensaje de Ana" }));
+    await user.click(screen.getByRole("button", { name: "Más emojis" }));
+    await user.click(screen.getByRole("button", { name: "Reaccionar con 🇪🇸" }));
+    expect(onSelect).toHaveBeenCalledWith("🇪🇸");
+  });
+
   it("coloca el menú en un portal fijo limitado al viewport", async () => {
     const user = userEvent.setup();
     render(<ReactionPicker ownerName="Ana" disabled={false} onSelect={vi.fn()} />);
@@ -162,5 +183,19 @@ describe("chips de reacción", () => {
     const chip = screen.getByLabelText("🚀, 2 reacciones");
     expect(chip.tagName).toBe("SPAN");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("dibuja las reacciones con bandera como imagen local", () => {
+    render(
+      <MessageReactionChips
+        reactions={[{ emoji: "🇪🇸", count: 1, reacted_by_me: false }]}
+        archived={false}
+        busy={false}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    const chip = screen.getByRole("button", { name: "🇪🇸, 1 reacción. Reaccionar con 🇪🇸" });
+    expect(chip.querySelector("img")).toHaveAttribute("src", "/flags/es.svg");
   });
 });

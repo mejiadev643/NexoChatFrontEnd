@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   acceptTransfer: vi.fn(),
   declineTransfer: vi.fn(),
   playSound: vi.fn(),
+  playMentionSound: vi.fn(),
   unlockAudio: vi.fn(),
   soundEnabled: vi.fn(),
   setSoundEnabled: vi.fn(),
@@ -94,6 +95,7 @@ vi.mock("next-themes", () => ({
 }));
 vi.mock("@/lib/notification-sound", () => ({
   playNotificationSound: mocks.playSound,
+  playMentionSound: mocks.playMentionSound,
   unlockAudio: mocks.unlockAudio,
   isNotificationSoundEnabled: mocks.soundEnabled,
   setNotificationSoundEnabled: mocks.setSoundEnabled,

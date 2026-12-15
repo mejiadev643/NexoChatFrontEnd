@@ -101,3 +101,54 @@ export function playNotificationSound(): void {
     // Nunca debe romper la mensajería por un fallo de audio.
   }
 }
+
+// Tono de mención (spec 019): más largo y fuerte que el normal. Cuatro notas
+// que terminan en ~1,22 s (nunca por encima del máximo obligatorio de 3 s) y
+// ganancia maestra pico de 0.95 (> 0.75 del tono normal).
+function scheduleMentionTone(active: AudioContext): void {
+  const now = active.currentTime;
+  const master = active.createGain();
+  master.gain.setValueAtTime(0.0001, now);
+  master.gain.exponentialRampToValueAtTime(0.95, now + 0.02);
+  master.gain.exponentialRampToValueAtTime(0.0001, now + 1.2);
+  master.connect(active.destination);
+
+  [
+    { frequency: 880, start: 0, duration: 0.22 },
+    { frequency: 1108.73, start: 0.2, duration: 0.24 },
+    { frequency: 1318.51, start: 0.44, duration: 0.28 },
+    { frequency: 1760, start: 0.72, duration: 0.48 },
+  ].forEach(({ frequency, start, duration }) => {
+    const oscillator = active.createOscillator();
+    const gain = active.createGain();
+    oscillator.type = "triangle";
+    oscillator.frequency.setValueAtTime(frequency, now + start);
+    gain.gain.setValueAtTime(0.0001, now + start);
+    gain.gain.exponentialRampToValueAtTime(1, now + start + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + start + duration);
+    oscillator.connect(gain);
+    gain.connect(master);
+    oscillator.start(now + start);
+    oscillator.stop(now + start + duration + 0.02);
+  });
+}
+
+/**
+ * Reproduce el aviso largo y fuerte de menciones personales o `@todos`.
+ * Respeta el silencio global y tolera la ausencia de Web Audio.
+ */
+export function playMentionSound(): void {
+  if (!isNotificationSoundEnabled()) return;
+  const Constructor = getAudioContextConstructor();
+  if (!Constructor) return;
+
+  try {
+    unlockAudio();
+    if (!context) return;
+
+    scheduleMentionTone(context);
+    if (context.state === "suspended") void context.resume().catch(() => undefined);
+  } catch {
+    // Nunca debe romper la mensajería por un fallo de audio.
+  }
+}

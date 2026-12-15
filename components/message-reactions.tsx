@@ -6,7 +6,15 @@ import { createPortal } from "react-dom";
 import { Plus, Smile } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { MessageReaction, ReactionEmoji } from "@/interfaces/MessageInterface";
-import { REACTION_EMOJIS, isValidReactionEmoji } from "@/lib/reactions";
+import { REACTION_EMOJIS, getFlagImage, isValidReactionEmoji } from "@/lib/reactions";
+
+// Dibuja banderas locales como imagen para que se vean igual en Windows;
+// cualquier otro emoji se mantiene como texto.
+export function EmojiGlyph({ emoji, className = "inline-block h-[1.1em] w-[1.45em] rounded-[2px] object-cover align-middle" }: { emoji: string; className?: string }) {
+  const flag = getFlagImage(emoji);
+  if (!flag) return <>{emoji}</>;
+  return <img src={flag.src} alt={flag.label} draggable={false} className={className} />;
+}
 
 function reactionCountLabel(count: number): string {
   return count === 1 ? "1 reacción" : `${count} reacciones`;
@@ -40,7 +48,7 @@ export function MessageReactionChips({
               aria-label={label}
               className="inline-flex items-center gap-1 rounded-full border border-current/20 px-2 py-0.5 text-xs"
             >
-              <span aria-hidden="true">{reaction.emoji}</span>
+              <span aria-hidden="true"><EmojiGlyph emoji={reaction.emoji} /></span>
               <span aria-hidden="true">{reaction.count}</span>
             </span>
           );
@@ -63,7 +71,7 @@ export function MessageReactionChips({
                 : "border-current/20 hover:bg-current/10"
             }`}
           >
-            <span aria-hidden="true">{reaction.emoji}</span>
+            <span aria-hidden="true"><EmojiGlyph emoji={reaction.emoji} /></span>
             <span aria-hidden="true">{reaction.count}</span>
           </button>
         );
@@ -99,7 +107,7 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
   {
     id: "animales",
     label: "Animales",
-    emojis: ["🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔", "🐧", "🦄"],
+    emojis: ["🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔", "🐧", "🦄", "🐗", "🐴", "🐝", "🦋", "🐌", "🐞", "🐢", "🐍", "🐙", "🦀", "🐬", "🐳", "🐊", "🦓", "🦒", "🐘", "🦉", "🐺"],
   },
   {
     id: "comida",
@@ -115,6 +123,11 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
     id: "simbolos",
     label: "Símbolos",
     emojis: ["✅", "❌", "⭐", "✨", "❓", "❗", "♥️", "♦️", "♠️", "♣️", "🔥", "💯", "💫", "♻️", "⚠️", "🚀", "🎯", "🏆"],
+  },
+  {
+    id: "banderas",
+    label: "Banderas",
+    emojis: ["🇪🇸", "🇲🇽", "🇦🇷", "🇨🇴", "🇨🇱", "🇵🇪", "🇻🇪", "🇪🇨", "🇺🇾", "🇵🇾", "🇧🇴", "🇨🇷", "🇵🇦", "🇬🇹", "🇭🇳", "🇸🇻", "🇳🇮", "🇩🇴", "🇨🇺", "🇵🇷", "🇧🇷", "🇺🇸", "🇨🇦", "🇬🇧", "🇫🇷", "🇩🇪", "🇮🇹", "🇵🇹", "🇯🇵", "🇨🇳", "🇰🇷", "🇮🇳", "🇦🇺"],
   },
 ];
 
@@ -375,7 +388,7 @@ export function ReactionPicker({ ownerName, disabled, onSelect, onOpenChange, bo
                 onClick={() => selectEmoji(emoji)}
                 className="rounded p-1.5 text-lg hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
               >
-                {emoji}
+                <EmojiGlyph emoji={emoji} className="mx-auto block h-[1.1em] w-[1.45em] rounded-[2px] object-cover" />
               </button>
             ))}
           </div>
@@ -425,7 +438,7 @@ export function ReactionPicker({ ownerName, disabled, onSelect, onOpenChange, bo
                           onClick={() => selectEmoji(emoji)}
                           className="rounded p-1 text-base hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
                         >
-                          {emoji}
+                          <EmojiGlyph emoji={emoji} className="mx-auto block h-[1.1em] w-[1.45em] rounded-[2px] object-cover" />
                         </button>
                       );
                     })}

@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
 import type { MessageMention } from "@/interfaces/MessageInterface";
 import { isSafeHttpUrl } from "@/lib/link-preview";
+import { getFlagImage } from "@/lib/reactions";
 
-// Caracteres que forman palabra para las fronteras de mención. Se mantienen
-// iguales al resaltado previo para no romper `@Ana` ni `correo@Ana`.
-const MENTION_WORD_CHARS = "0-9A-Za-z_À-ÖØ-öø-ÿ";
+// Caracteres que forman palabra para las fronteras de mención: letras y
+// números Unicode más guion bajo, iguales a la validación del backend.
+const MENTION_WORD_PATTERN = "\\p{L}\\p{N}_";
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"']+/gi;
 const TRAILING_PUNCTUATION = /[.,;:!?'"“”‘’«»]/;
 
@@ -65,18 +66,63 @@ export function findLinkMatches(content: string): LinkMatch[] {
   return matches;
 }
 
+// Sustituye banderas Unicode soportadas por su SVG local; así se ven también
+// en Windows, donde el emoji de bandera se dibuja como dos letras.
+function renderFlags(text: string, offset: number): ReactNode {
+  if (!text) return text;
+  const pattern = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let matched = false;
+  for (const match of text.matchAll(pattern)) {
+    const value = match[0];
+    const flag = getFlagImage(value);
+    if (!flag) continue;
+    matched = true;
+    const index = match.index ?? 0;
+    if (index > lastIndex) nodes.push(text.slice(lastIndex, index));
+    nodes.push(
+      <img
+        key={`flag-${offset + index}`}
+        src={flag.src}
+        alt={flag.label}
+        draggable={false}
+        className="inline-block h-[1.1em] w-[1.45em] rounded-[2px] object-cover align-[-0.15em]"
+      />,
+    );
+    lastIndex = index + value.length;
+  }
+  if (!matched) return text;
+  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  return nodes;
+}
+
+// Utilidad para vistas cortas (lista de chats, citas, fijados) que sólo
+// necesitan sustituir banderas sin resaltar menciones ni enlazar URLs.
+export function renderFlagEmojis(text: string): ReactNode {
+  return renderFlags(text, 0);
+}
+
+function appendRendered(nodes: ReactNode[], rendered: ReactNode): void {
+  if (Array.isArray(rendered)) nodes.push(...rendered);
+  else nodes.push(rendered);
+}
+
 function renderMentions(
   text: string,
   names: string[],
   own: boolean,
   offset: number,
+  mentionAll: boolean,
 ): ReactNode {
-  if (names.length === 0) return text;
+  // Con `mention_all` activo se resalta también el token exacto `@todos`.
+  const tokens = mentionAll && !names.includes("todos") ? [...names, "todos"] : names;
+  if (tokens.length === 0) return renderFlags(text, offset);
   const pattern = new RegExp(
-    `(^|[^${MENTION_WORD_CHARS}@])(@(?:${names.map(escapeRegExp).join("|")}))(?![${MENTION_WORD_CHARS}])`,
-    "g",
+    `(^|[^${MENTION_WORD_PATTERN}@])(@(?:${tokens.map(escapeRegExp).join("|")}))(?![${MENTION_WORD_PATTERN}])`,
+    "gu",
   );
-  const mentionTexts = new Set(names.map((name) => `@${name}`));
+  const mentionTexts = new Set(tokens.map((name) => `@${name}`));
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   for (const match of text.matchAll(pattern)) {
@@ -84,7 +130,7 @@ function renderMentions(
     if (!mentionTexts.has(mention)) continue;
     const index = match.index ?? 0;
     const delimiter = match[1] ?? "";
-    if (index > lastIndex) nodes.push(text.slice(lastIndex, index));
+    if (index > lastIndex) appendRendered(nodes, renderFlags(text.slice(lastIndex, index), offset + lastIndex));
     if (delimiter) nodes.push(delimiter);
     nodes.push(
       <mark
@@ -98,8 +144,8 @@ function renderMentions(
     );
     lastIndex = index + delimiter.length + mention.length;
   }
-  if (nodes.length === 0) return text;
-  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  if (nodes.length === 0) return renderFlags(text, offset);
+  if (lastIndex < text.length) appendRendered(nodes, renderFlags(text.slice(lastIndex), offset + lastIndex));
   return nodes;
 }
 
@@ -110,12 +156,13 @@ export function renderMessageContent(
   content: string,
   mentions: MessageMention[] | undefined,
   own: boolean,
+  mentionAll = false,
 ): ReactNode {
   const names = [...new Set((mentions ?? []).map((mention) => mention.name).filter(Boolean))]
     .sort((first, second) => second.length - first.length);
   const links = findLinkMatches(content);
   if (links.length === 0) {
-    return renderMentions(content, names, own, 0);
+    return renderMentions(content, names, own, 0, mentionAll);
   }
 
   const nodes: ReactNode[] = [];
@@ -123,7 +170,7 @@ export function renderMessageContent(
   for (const link of links) {
     if (link.start > cursor) {
       const chunk = content.slice(cursor, link.start);
-      const rendered = renderMentions(chunk, names, own, cursor);
+      const rendered = renderMentions(chunk, names, own, cursor, mentionAll);
       if (Array.isArray(rendered)) nodes.push(...rendered);
       else nodes.push(rendered);
     }
@@ -142,7 +189,7 @@ export function renderMessageContent(
   }
   if (cursor < content.length) {
     const tail = content.slice(cursor);
-    const rendered = renderMentions(tail, names, own, cursor);
+    const rendered = renderMentions(tail, names, own, cursor, mentionAll);
     if (Array.isArray(rendered)) nodes.push(...rendered);
     else nodes.push(rendered);
   }

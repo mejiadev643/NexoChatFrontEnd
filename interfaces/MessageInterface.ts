@@ -82,6 +82,8 @@ export interface Message {
   attachment?: { name: string; mime_type: string; size_bytes: number } | null;
   reactions?: MessageReaction[];
   mentions?: MessageMention[];
+  // Mención global @todos (spec 019): siempre booleano tras normalizar.
+  mention_all?: boolean;
   link_preview?: LinkPreview | null;
   sticker?: MessageSticker | null;
 }
@@ -94,6 +96,7 @@ export type SendMessageResponse =
     type?: "text";
     reply_to_message_id?: number;
     mentions?: number[];
+    mention_all?: boolean;
     view_once?: boolean;
   }
   | {

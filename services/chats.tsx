@@ -117,6 +117,7 @@ export function safeMessage(message: Message): Message {
     attachment: viewOnce ? null : (message.attachment ?? null),
     reactions: normalizeReactions(message.reactions),
     mentions: normalizeMentions(message.mentions),
+    mention_all: message.mention_all === true,
     link_preview: viewOnce ? null : normalizeLinkPreview(message.link_preview),
     sticker: viewOnce ? null : normalizeStickerRef(message.sticker),
   };
@@ -255,6 +256,7 @@ export async function uploadMessageAttachment(
   onProgress?: (progress: number) => void,
   mentions?: number[],
   viewOnce = false,
+  mentionAll = false,
 ): Promise<Message> {
   const form = new FormData();
   form.append("attachment", file);
@@ -263,6 +265,7 @@ export async function uploadMessageAttachment(
   // Laravel espera el arreglo como `mentions[]` en multipart.
   for (const id of new Set(mentions ?? [])) form.append("mentions[]", String(id));
   if (viewOnce) form.append("view_once", "true");
+  if (mentionAll) form.append("mention_all", "true");
   const response = await api.post<Message>(`/api/conversations/${chatId}/messages`, form, {
     headers: { "Content-Type": "multipart/form-data" },
     onUploadProgress: (event) => {

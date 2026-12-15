@@ -6,6 +6,69 @@ export const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"
 
 export type QuickReactionEmoji = (typeof REACTION_EMOJIS)[number];
 
+// Banderas disponibles como SVG locales. Windows no dibuja las banderas
+// Unicode (muestra pares de letras), por eso la UI las sustituye por imágenes.
+const FLAG_COUNTRIES: Record<string, string> = {
+  es: "España",
+  mx: "México",
+  ar: "Argentina",
+  co: "Colombia",
+  cl: "Chile",
+  pe: "Perú",
+  ve: "Venezuela",
+  ec: "Ecuador",
+  uy: "Uruguay",
+  py: "Paraguay",
+  bo: "Bolivia",
+  cr: "Costa Rica",
+  pa: "Panamá",
+  gt: "Guatemala",
+  hn: "Honduras",
+  sv: "El Salvador",
+  ni: "Nicaragua",
+  do: "República Dominicana",
+  cu: "Cuba",
+  pr: "Puerto Rico",
+  br: "Brasil",
+  us: "Estados Unidos",
+  ca: "Canadá",
+  gb: "Reino Unido",
+  fr: "Francia",
+  de: "Alemania",
+  it: "Italia",
+  pt: "Portugal",
+  jp: "Japón",
+  cn: "China",
+  kr: "Corea del Sur",
+  in: "India",
+  au: "Australia",
+};
+
+export interface FlagImageInfo {
+  code: string;
+  src: string;
+  label: string;
+}
+
+// Sólo dos indicadores regionales consecutivos forman una bandera; el resto
+// de emojis (incluidas secuencias ZWJ o tonos de piel) se renderiza como texto.
+export function flagEmojiCode(value: string): string | null {
+  const points = Array.from(value);
+  if (points.length !== 2) return null;
+  const codes = points.map((point) => point.codePointAt(0) ?? 0);
+  const isRegional = (code: number) => code >= 0x1f1e6 && code <= 0x1f1ff;
+  if (!codes.every(isRegional)) return null;
+  return codes.map((code) => String.fromCharCode(97 + code - 0x1f1e6)).join("");
+}
+
+export function getFlagImage(value: string): FlagImageInfo | null {
+  const code = flagEmojiCode(value);
+  if (!code) return null;
+  const country = FLAG_COUNTRIES[code];
+  if (!country) return null;
+  return { code, src: `/flags/${code}.svg`, label: `Bandera de ${country}` };
+}
+
 // Límites alineados con el contrato del backend (spec 007).
 const MAX_REACTION_CODE_POINTS = 8;
 const MAX_REACTION_BYTES = 32;

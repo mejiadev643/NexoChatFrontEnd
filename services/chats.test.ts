@@ -249,6 +249,68 @@ describe("servicios de chats", () => {
     expect(uploaded.mentions).toEqual([{ id: 8, name: "Ana" }]);
   });
 
+  it("normaliza mention_all a booleano y lo envía en JSON y multipart cuando corresponde", async () => {
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", () => HttpResponse.json([
+      {
+        id: 84,
+        conversation_id: 25,
+        user_id: 3,
+        content: "@todos",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        user: { id: 3, name: "Miembro", avatar_url: null },
+        mention_all: true,
+      },
+      {
+        id: 85,
+        conversation_id: 25,
+        user_id: 3,
+        content: "Mensaje antiguo",
+        type: "text",
+        created_at: "2026-01-04T00:00:00Z",
+        user: { id: 3, name: "Miembro", avatar_url: null },
+      },
+    ])));
+
+    const messages = await fetchMessages(25);
+    expect(messages[0].mention_all).toBe(true);
+    expect(messages[1].mention_all).toBe(false);
+
+    const response = {
+      id: 86,
+      conversation_id: 25,
+      user_id: 1,
+      content: "@todos",
+      type: "text",
+      created_at: "2026-01-04T00:00:00Z",
+      user: { id: 1, name: "Cuenta", avatar_url: null },
+      mention_all: true,
+    };
+    const post = vi.spyOn(api, "post")
+      .mockResolvedValueOnce({ data: response } as never)
+      .mockResolvedValueOnce({ data: response } as never)
+      .mockResolvedValueOnce({ data: { ...response, mention_all: undefined } } as never);
+
+    const sent = await sendMessage(25, { content: "@todos", type: "text", mention_all: true });
+    expect(post).toHaveBeenNthCalledWith(1, "/api/conversations/25/messages", {
+      content: "@todos",
+      type: "text",
+      mention_all: true,
+    });
+    expect(sent.mention_all).toBe(true);
+
+    const file = new File(["texto"], "nota.txt", { type: "text/plain" });
+    await uploadMessageAttachment(25, file, "@todos", undefined, undefined, undefined, false, true);
+    const withMentionAll = (post.mock.calls[1] as unknown as [string, FormData])[1];
+    expect(withMentionAll.get("mention_all")).toBe("true");
+    expect(withMentionAll.get("view_once")).toBeNull();
+    expect(withMentionAll.getAll("mentions[]")).toEqual([]);
+
+    await uploadMessageAttachment(25, file, "Hola");
+    const withoutMentionAll = (post.mock.calls[2] as unknown as [string, FormData])[1];
+    expect(withoutMentionAll.get("mention_all")).toBeNull();
+  });
+
   it("fija y quita el mensaje con PUT/DELETE y normaliza la respuesta", async () => {
     const pinnedPayload = {
       id: 71,

@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   acceptTransfer: vi.fn(),
   declineTransfer: vi.fn(),
   playSound: vi.fn(),
+  playMentionSound: vi.fn(),
   unlockAudio: vi.fn(),
   soundEnabled: vi.fn(),
   setSoundEnabled: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock("next-themes", () => ({
 }));
 vi.mock("@/lib/notification-sound", () => ({
   playNotificationSound: mocks.playSound,
+  playMentionSound: mocks.playMentionSound,
   unlockAudio: mocks.unlockAudio,
   isNotificationSoundEnabled: mocks.soundEnabled,
   setNotificationSoundEnabled: mocks.setSoundEnabled,
@@ -134,6 +136,7 @@ beforeEach(() => {
   mocks.acceptTransfer.mockReset().mockResolvedValue(undefined);
   mocks.declineTransfer.mockReset().mockResolvedValue(undefined);
   mocks.playSound.mockReset();
+  mocks.playMentionSound.mockReset();
   mocks.unlockAudio.mockReset();
   mocks.soundEnabled.mockReset().mockReturnValue(true);
   mocks.setSoundEnabled.mockReset();
@@ -515,13 +518,14 @@ describe("panel de conversaciones", () => {
 
     await waitFor(() => expect(handlers.has("user.1:.message.new")).toBe(true));
 
-    // Sin conversación abierta suena.
+    // Sin conversación abierta suena el tono normal, no el de mención.
     act(() => handlers.get("user.1:.message.new")?.({
       conversation_id: 10,
       unread_count: 1,
       message: sampleMessage({ user_id: 8 }),
     }));
     expect(mocks.playSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playMentionSound).not.toHaveBeenCalled();
 
     // Mensaje propio: nunca suena.
     act(() => handlers.get("user.1:.message.new")?.({
@@ -537,6 +541,7 @@ describe("panel de conversaciones", () => {
       message: sampleMessage({ id: 45, user_id: 8 }),
     }));
     expect(mocks.playSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playMentionSound).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Silenciar sonido de notificaciones" }));
     expect(mocks.setSoundEnabled).toHaveBeenCalledWith(false);
@@ -548,7 +553,7 @@ describe("panel de conversaciones", () => {
     expect(mocks.playSound).toHaveBeenCalledTimes(2);
   });
 
-  it("suena por una mención recibida aunque el grupo esté activo y nunca por menciones propias", async () => {
+  it("suena con el tono de mención por mención personal o @todos aunque el grupo esté activo y nunca por mensajes propios", async () => {
     const { echo, handlers } = makeEchoMock();
     mocks.fetchChats.mockResolvedValue([groupChat]);
     mocks.fetchMessages.mockResolvedValue([]);
@@ -570,9 +575,10 @@ describe("panel de conversaciones", () => {
         mentions: [{ id: 1, name: "Cuenta" }],
       }),
     }));
-    expect(mocks.playSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playMentionSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playSound).not.toHaveBeenCalled();
 
-    // Mensaje propio con mención: nunca suena.
+    // Mensaje propio con mención o @todos: nunca suena.
     act(() => handlers.get("user.1:.message.new")?.({
       conversation_id: 30,
       message: sampleMessage({
@@ -580,16 +586,33 @@ describe("panel de conversaciones", () => {
         conversation_id: 30,
         user_id: 1,
         mentions: [{ id: 1, name: "Cuenta" }],
+        mention_all: true,
       }),
     }));
-    expect(mocks.playSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playMentionSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playSound).not.toHaveBeenCalled();
 
-    // Sin mención y leyendo el grupo activo: se mantiene el silencio actual.
+    // Mención global de otra persona: mismo tono fuerte aunque se lea el chat.
     act(() => handlers.get("user.1:.message.new")?.({
       conversation_id: 30,
-      message: sampleMessage({ id: 48, conversation_id: 30, user_id: 8 }),
+      message: sampleMessage({
+        id: 48,
+        conversation_id: 30,
+        user_id: 8,
+        content: "@todos revisad",
+        mention_all: true,
+      }),
     }));
-    expect(mocks.playSound).toHaveBeenCalledTimes(1);
+    expect(mocks.playMentionSound).toHaveBeenCalledTimes(2);
+    expect(mocks.playSound).not.toHaveBeenCalled();
+
+    // Sin mención y leyendo el grupo activo: silencio.
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 30,
+      message: sampleMessage({ id: 49, conversation_id: 30, user_id: 8 }),
+    }));
+    expect(mocks.playMentionSound).toHaveBeenCalledTimes(2);
+    expect(mocks.playSound).not.toHaveBeenCalled();
   });
 
   it("sincroniza el contador con el valor devuelto por el servidor al abrir un chat", async () => {
@@ -603,6 +626,31 @@ describe("panel de conversaciones", () => {
 
     await waitFor(() => expect(mocks.read).toHaveBeenCalledWith(10));
     expect(await screen.findByLabelText("2 mensajes sin leer")).toBeInTheDocument();
+  });
+
+  it("manda al inicio de sesión al reintentar tras un 401 en la carga de chats", async () => {
+    const onLogout = vi.fn();
+    mocks.fetchChats.mockRejectedValue({ response: { status: 401 } });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={onLogout} />);
+
+    expect(await screen.findByText("Tu sesión terminó. Vuelve a iniciar sesión.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reintentar" }));
+    expect(onLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it("manda al inicio de sesión al reintentar tras un 401 al cargar mensajes", async () => {
+    const onLogout = vi.fn();
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockRejectedValue({ response: { status: 401 } });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={onLogout} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const alerts = await screen.findAllByText("Tu sesión terminó. Vuelve a iniciar sesión.");
+    expect(alerts.length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getByRole("button", { name: "Reintentar" }));
+    expect(onLogout).toHaveBeenCalledTimes(1);
   });
 
   it("inserta emojis en la posición del cursor y envía la referencia de respuesta", async () => {
@@ -628,6 +676,29 @@ describe("panel de conversaciones", () => {
     await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
 
     await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(10, { content: "h😀ola", type: "text", reply_to_message_id: 44 }));
+  });
+
+  it("el selector de emojis del composer agrupa animales y banderas e inserta en el cursor", async () => {
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje") as HTMLTextAreaElement;
+    await user.click(screen.getByRole("button", { name: "Insertar emoji" }));
+    const dialog = screen.getByRole("dialog", { name: "Selector de emojis" });
+    expect(within(dialog).getByText("Animales")).toBeInTheDocument();
+    expect(within(dialog).getByText("Banderas")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Insertar emoji 🇪🇸" }).querySelector("img"))
+      .toHaveAttribute("src", "/flags/es.svg");
+
+    await user.click(within(dialog).getByRole("button", { name: "Insertar emoji 🐼" }));
+    expect(composer).toHaveValue("🐼");
+
+    await user.click(screen.getByRole("button", { name: "Insertar emoji" }));
+    await user.click(screen.getByRole("button", { name: "Insertar emoji 🇪🇸" }));
+    expect(composer).toHaveValue("🐼🇪🇸");
   });
 
   it("envía con Enter y permite salto de línea con Alt+Enter", async () => {
@@ -798,12 +869,318 @@ describe("panel de conversaciones", () => {
 
     await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
     const composer = await screen.findByLabelText("Escribe un mensaje");
-    await user.type(composer, "hola @a");
+    await user.type(composer, "hola @");
     expect(screen.queryByRole("listbox", { name: "Menciones" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Mencionar a todos" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Equipo archivado/ }));
     expect(screen.queryByLabelText("Escribe un mensaje")).not.toBeInTheDocument();
     expect(screen.queryByRole("listbox", { name: "Menciones" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Mencionar a todos" })).not.toBeInTheDocument();
+  });
+
+  it("muestra @todos en el autocompletado de grupos activos, filtra por prefijo y permite clic, flechas y Escape", async () => {
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+
+    await user.type(composer, "hola @");
+    const list = await screen.findByRole("listbox", { name: "Menciones" });
+    const allOption = within(list).getByRole("option", { name: "Mencionar a todos" });
+    expect(allOption).toHaveAttribute("id", "mention-option-all");
+    expect(allOption).toHaveAttribute("aria-selected", "true");
+    expect(allOption).toHaveTextContent("Todos");
+    expect(allOption).toHaveTextContent("Avisar a todo el grupo");
+    expect(composer).toHaveAttribute("aria-activedescendant", "mention-option-all");
+
+    await user.keyboard("{ArrowDown}");
+    expect(within(list).getByRole("option", { name: "Mencionar a Ana Prueba" })).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{ArrowUp}");
+    expect(allOption).toHaveAttribute("aria-selected", "true");
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox", { name: "Menciones" })).not.toBeInTheDocument();
+
+    await user.clear(composer);
+    await user.type(composer, "hola @ana");
+    expect(screen.queryByRole("option", { name: "Mencionar a todos" })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Mencionar a Ana Prueba" })).toBeInTheDocument();
+
+    await user.clear(composer);
+    await user.type(composer, "hola @to");
+    await user.click(await screen.findByRole("option", { name: "Mencionar a todos" }));
+    expect(composer).toHaveValue("hola @todos ");
+    expect(screen.queryByRole("listbox", { name: "Menciones" })).not.toBeInTheDocument();
+  });
+
+  it("selecciona @todos con Enter/Tab, lo inserta en el cursor y combina con menciones personales", async () => {
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.sendMessage.mockResolvedValue(sampleMessage({ id: 94, conversation_id: 30, user_id: 1 }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje") as HTMLTextAreaElement;
+
+    await user.type(composer, "@to");
+    await screen.findByRole("option", { name: "Mencionar a todos" });
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("@todos ");
+
+    await user.type(composer, "@a");
+    await user.click(await screen.findByRole("option", { name: "Mencionar a Ana Prueba" }));
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(30, {
+      content: "@todos @Ana Prueba",
+      type: "text",
+      mentions: [8],
+      mention_all: true,
+    }));
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // Con Tab se confirma la opción global en la posición del cursor.
+    await user.type(composer, "Hola mundo");
+    composer.focus();
+    composer.setSelectionRange(5, 5);
+    await user.keyboard("@to");
+    await screen.findByRole("option", { name: "Mencionar a todos" });
+    await user.keyboard("{Tab}");
+    expect(composer).toHaveValue("Hola @todos mundo");
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("no envía mention_all sin intención o si el token @todos ya no es válido, pero conserva menciones personales", async () => {
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    let nextId = 95;
+    mocks.sendMessage.mockImplementation(async (_chatId: number, payload: { content: string }) => sampleMessage({
+      id: nextId++,
+      conversation_id: 30,
+      user_id: 1,
+      content: payload.content,
+    }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+
+    // Intención marcada junto con una mención personal; se borra @todos y la
+    // mención personal cuyo texto sigue presente debe enviarse igual.
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    await user.type(composer, "@a");
+    await user.click(await screen.findByRole("option", { name: "Mencionar a Ana Prueba" }));
+    await user.clear(composer);
+    await user.type(composer, "@Ana Prueba ");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, {
+      content: "@Ana Prueba",
+      type: "text",
+      mentions: [8],
+    });
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // Escrito a mano sin seleccionar la opción: no lleva mention_all.
+    await user.type(composer, "Hola @todos ");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(2));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, { content: "Hola @todos", type: "text" });
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // Seleccionado pero convertido en @todos2: no lleva mention_all.
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    await user.clear(composer);
+    await user.type(composer, "@todos2 ");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(3));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, { content: "@todos2", type: "text" });
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // Seleccionado pero dentro de un correo: no lleva mention_all.
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    await user.clear(composer);
+    await user.type(composer, "correo@todos ");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(4));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, { content: "correo@todos", type: "text" });
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // Seleccionado pero precedido de una letra no latina: tampoco es token válido.
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    fireEvent.change(composer, { target: { value: "мама@todos " } });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(5));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, { content: "мама@todos", type: "text" });
+  });
+
+  it("conserva la intención de @todos si el envío falla y la limpia tras un envío exitoso", async () => {
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.sendMessage
+      .mockRejectedValueOnce({ response: { status: 500 } })
+      .mockResolvedValueOnce(sampleMessage({ id: 96, conversation_id: 30, user_id: 1 }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    expect(await screen.findByText(/No se pudo completar la solicitud/)).toBeInTheDocument();
+    expect(composer).toHaveValue("@todos ");
+
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledTimes(2));
+    expect(mocks.sendMessage).toHaveBeenLastCalledWith(30, {
+      content: "@todos",
+      type: "text",
+      mention_all: true,
+    });
+    await waitFor(() => expect(composer).toHaveValue(""));
+  });
+
+  it("envía mention_all en adjunto y view_once, y lo limpia tras enviar", async () => {
+    Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:adjunto"), configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.upload.mockResolvedValue(sampleMessage({
+      id: 97,
+      conversation_id: 30,
+      user_id: 1,
+      content: "",
+      type: "file",
+      attachment: { name: "informe.pdf", mime_type: "application/pdf", size_bytes: 3 },
+    }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+    await user.type(composer, "Mira @to");
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("Mira @todos ");
+    const file = new File(["pdf"], "informe.pdf", { type: "application/pdf" });
+    await user.upload(screen.getByLabelText("Adjuntar archivo"), file);
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    await waitFor(() => expect(mocks.upload).toHaveBeenCalledWith(
+      30,
+      file,
+      "Mira @todos",
+      undefined,
+      expect.any(Function),
+      undefined,
+      false,
+      true,
+    ));
+    await waitFor(() => expect(composer).toHaveValue(""));
+
+    // View-once con imagen y @todos: la marca viaja también por multipart.
+    await user.click(screen.getByRole("button", { name: "Ver una sola vez" }));
+    const image = new File(["img"], "foto.png", { type: "image/png" });
+    await user.upload(screen.getByLabelText("Adjuntar archivo"), image);
+    await user.type(composer, "Mira @to");
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("Mira @todos ");
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    await waitFor(() => expect(mocks.upload).toHaveBeenNthCalledWith(
+      2,
+      30,
+      image,
+      "Mira @todos",
+      undefined,
+      expect.any(Function),
+      undefined,
+      true,
+      true,
+    ));
+  });
+
+  it("envía mention_all al enviar una nota de voz con @todos seleccionado", async () => {
+    const stopTrack = vi.fn();
+    Object.defineProperty(window.navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] }) },
+      configurable: true,
+    });
+    Object.defineProperty(window, "MediaRecorder", {
+      value: FakeMediaRecorder,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, "createObjectURL", { value: vi.fn().mockReturnValue("blob:voz"), configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.upload.mockResolvedValue(sampleMessage({
+      id: 98,
+      conversation_id: 30,
+      user_id: 1,
+      content: "",
+      type: "audio",
+      attachment: { name: "nota-de-voz.webm", mime_type: "audio/webm", size_bytes: 4 },
+    }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("button", { name: "Grabar nota de voz" }));
+    await screen.findByText("Grabando");
+    await user.click(screen.getByRole("button", { name: "Detener grabación" }));
+    await user.click(await screen.findByRole("button", { name: "Enviar nota de voz" }));
+
+    await waitFor(() => expect(mocks.upload).toHaveBeenCalledWith(
+      30,
+      expect.any(File),
+      "@todos",
+      undefined,
+      expect.any(Function),
+      undefined,
+      false,
+      true,
+    ));
+    expect(stopTrack).toHaveBeenCalled();
+  });
+
+  it("descarta la intención de @todos al cambiar de conversación", async () => {
+    const otherGroup = { ...groupChat, id: 31, name: "Otro grupo" };
+    mocks.fetchChats.mockResolvedValue([groupChat, otherGroup]);
+    mocks.fetchMessages.mockResolvedValue([]);
+    mocks.sendMessage.mockResolvedValue(sampleMessage({ id: 99, conversation_id: 31, user_id: 1 }));
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const composer = await screen.findByLabelText("Escribe un mensaje");
+    await user.type(composer, "@to");
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("@todos ");
+
+    await user.click(screen.getByRole("button", { name: /Otro grupo/ }));
+    await waitFor(() => expect(mocks.fetchMessages).toHaveBeenLastCalledWith(31));
+    await user.click(screen.getByRole("button", { name: "Enviar mensaje" }));
+
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(31, {
+      content: "@todos",
+      type: "text",
+    }));
   });
 
   it("muestra la cita autorizada por reply_to cuando el mensaje original no está en los 50 cargados", async () => {
@@ -1701,6 +2078,55 @@ describe("panel de conversaciones", () => {
     expect(bubble!.querySelector("b")).toBeNull();
     expect(bubble!.textContent).toContain("@Luis");
     expect(within(bubble as HTMLElement).queryByText("@Luis", { selector: "mark" })).not.toBeInTheDocument();
+  });
+
+  it("resalta @todos en la burbuja sólo si mention_all está activo y mantiene las menciones personales", async () => {
+    mocks.fetchChats.mockResolvedValue([groupChat]);
+    mocks.fetchMessages.mockResolvedValue([
+      sampleMessage({
+        id: 83,
+        conversation_id: 30,
+        content: "Aviso @todos",
+        mention_all: true,
+      }),
+      sampleMessage({
+        id: 84,
+        conversation_id: 30,
+        content: "Manual @todos",
+      }),
+      sampleMessage({
+        id: 85,
+        conversation_id: 30,
+        user_id: 1,
+        user: { id: 1, name: "Cuenta" },
+        content: "@todos y @Ana Prueba",
+        mention_all: true,
+        mentions: [{ id: 8, name: "Ana Prueba" }],
+      }),
+    ]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Equipo/ }));
+    const article83 = await waitFor(() => {
+      const element = document.getElementById("message-83");
+      if (!element) throw new Error("Falta el mensaje 83");
+      return element;
+    });
+    const markAll = within(article83).getByText("@todos");
+    expect(markAll.tagName).toBe("MARK");
+    expect(markAll.className).toContain("text-primary");
+
+    const article84 = document.getElementById("message-84") as HTMLElement;
+    expect(within(article84).queryByText("@todos", { selector: "mark" })).not.toBeInTheDocument();
+    expect(article84.textContent).toContain("Manual @todos");
+
+    const article85 = document.getElementById("message-85") as HTMLElement;
+    const ownAll = within(article85).getByText("@todos");
+    expect(ownAll.tagName).toBe("MARK");
+    expect(ownAll.className).toContain("text-primary-foreground");
+    const ownPersonal = within(article85).getByText("@Ana Prueba");
+    expect(ownPersonal.tagName).toBe("MARK");
   });
 
   it("abre Responder con doble clic y lo ignora en controles interactivos", async () => {

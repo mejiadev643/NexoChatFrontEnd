@@ -14,7 +14,7 @@ import { useStore } from "@/hooks/store";
 import type { Chat, ChatParticipant, GroupProfile, UserSearchResult } from "@/interfaces/ChatInterface";
 import type { Message, MessageMention, MessageReaction, ReactionEmoji, SendMessageResponse, ViewOnceAttachment } from "@/interfaces/MessageInterface";
 import { normalizeLinkPreview } from "@/lib/link-preview";
-import { renderMessageContent } from "@/lib/message-content";
+import { renderFlagEmojis, renderMessageContent } from "@/lib/message-content";
 import { applyReactionEvent, toggleReactionOptimistically } from "@/lib/reactions";
 import { ATTACHMENT_ACCEPT, validateAttachment, withDerivedAttachmentName } from "@/lib/uploads";
 import { stickerErrorMessage } from "@/lib/stickers";
@@ -45,7 +45,7 @@ import MediaAttachment from "./media-attachment";
 import AudioRecorder from "./audio-recorder";
 import GroupProfilePanel from "./group-profile-panel";
 import LinkPreviewCard from "./link-preview-card";
-import { MessageReactionChips, ReactionPicker } from "./message-reactions";
+import { EMOJI_CATEGORIES, EmojiGlyph, MessageReactionChips, ReactionPicker } from "./message-reactions";
 import ProfileView from "./profile-view";
 import StickerCreateDialog from "./sticker-create-dialog";
 import StickerMessage from "./sticker-message";
@@ -55,6 +55,7 @@ import ProtectedAvatar from "./protected-avatar";
 import ViewOnceDialog from "./view-once-dialog";
 import {
   isNotificationSoundEnabled,
+  playMentionSound,
   playNotificationSound,
   setNotificationSoundEnabled,
   unlockAudio,
@@ -67,7 +68,6 @@ interface TransferOffer {
   groupName: string | null;
   requestedBy: { id: number; name: string; avatar_url?: string | null };
 }
-const EMOJIS = ["😀", "😄", "😂", "🙂", "😉", "😍", "🤔", "😅", "😭", "❤️", "👍", "👎", "🙏", "🙌", "🎉", "👋"];
 // Altura máxima del composer; a partir de aquí se hace scroll interno.
 const COMPOSER_MAX_HEIGHT = 160;
 // El backend limita el historial a 50 mensajes por página.
@@ -244,6 +244,24 @@ interface MentionTrigger {
   query: string;
 }
 
+// Opción del autocompletado: miembro concreto o mención global @todos.
+type MentionCandidate =
+  | { kind: "all" }
+  | { kind: "person"; person: ChatParticipant };
+
+function mentionCandidateOptionId(candidate: MentionCandidate | undefined): string {
+  if (!candidate) return "";
+  return candidate.kind === "all" ? "all" : String(candidate.person.id);
+}
+
+// Normaliza el texto tras `@` para comparar sin distinguir mayúsculas ni acentos.
+function normalizeMentionQuery(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase("es");
+}
+
 // Medición de scroll ligada a una carga concreta de mensajes anteriores. Así
 // un mensaje entrante o una reacción no consumen la compensación del prepend.
 interface PreservedScroll {
@@ -260,20 +278,20 @@ interface PreservedScroll {
 function mentionTriggerAt(text: string, cursor: number): MentionTrigger | null {
   const safeCursor = Math.max(0, Math.min(cursor, text.length));
   const beforeCursor = text.slice(0, safeCursor);
-  const match = /(?:^|[^\wÀ-ÖØ-öø-ÿ])@([^\s@]*)$/.exec(beforeCursor);
+  const match = /(?:^|[^\p{L}\p{N}_@])@([^\s@]*)$/u.exec(beforeCursor);
   if (!match) return null;
   const query = match[1];
   return { start: safeCursor - query.length - 1, end: safeCursor, query };
 }
 
-// Caracteres que forman palabra para las fronteras de mención. Se reutilizan
-// tanto al filtrar IDs antes de enviar como al resaltar el texto guardado.
-const MENTION_WORD_CHARS = "0-9A-Za-z_À-ÖØ-öø-ÿ";
+// Categorías Unicode de palabra (letras/números de cualquier alfabeto y guion
+// bajo) iguales a las del backend para `@todos` y menciones.
+const MENTION_WORD_PATTERN = "\\p{L}\\p{N}_";
 // Una mención válida empieza al inicio o tras un separador (nunca dentro de
 // `correo@Ana`) y termina en frontera de palabra (nunca `@Ana` dentro de
 // `@Anabel`). El separador se conserva al renderizar.
 function mentionPatternSource(name: string): string {
-  return `(^|[^${MENTION_WORD_CHARS}@])(@${escapeRegExp(name)})(?![${MENTION_WORD_CHARS}])`;
+  return `(^|[^${MENTION_WORD_PATTERN}@])(@${escapeRegExp(name)})(?![${MENTION_WORD_PATTERN}])`;
 }
 
 function escapeRegExp(value: string): string {
@@ -281,7 +299,7 @@ function escapeRegExp(value: string): string {
 }
 
 function textContainsMention(text: string, name: string): boolean {
-  return new RegExp(mentionPatternSource(name)).test(text);
+  return new RegExp(mentionPatternSource(name), "u").test(text);
 }
 
 // Sólo se envían menciones cuyo texto siga presente como mención completa: si
@@ -291,6 +309,12 @@ function mentionIdsStillPresent(text: string, mentions: MessageMention[]): numbe
   return mentions
     .filter((mention) => textContainsMention(text, mention.name))
     .map((mention) => mention.id);
+}
+
+// Sólo `@todos` en minúsculas exactas y con fronteras de mención activa la
+// mención global (spec 019); `@Todos`, `@todos2` o `correo@todos` no cuentan.
+function textContainsMentionAllToken(text: string): boolean {
+  return textContainsMention(text, "todos");
 }
 
 export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
@@ -353,6 +377,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const [stickerLibraryError, setStickerLibraryError] = useState<string | null>(null);
   const [stickerNotice, setStickerNotice] = useState<string | null>(null);
   const [selectedMentions, setSelectedMentions] = useState<MessageMention[]>([]);
+  const [mentionAllIntent, setMentionAllIntent] = useState(false);
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
@@ -536,6 +561,16 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const handleSessionExpired = useCallback(() => {
     setSessionExpired(true);
   }, []);
+
+  // Si la sesión ya venció, «Reintentar» no debe repetir la petición: vuelve
+  // al inicio de sesión. Si no, ejecuta la acción de recarga normal.
+  const retryOrLogin = useCallback((retry: () => void) => {
+    if (sessionExpired) {
+      void onLogout();
+      return;
+    }
+    retry();
+  }, [sessionExpired, onLogout]);
 
   // Biblioteca de stickers (favoritos y colecciones). Cada petición tiene
   // secuencia para descartar respuestas viejas si se recarga varias veces.
@@ -793,6 +828,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   useEffect(() => {
     setMentionTrigger(null);
     setSelectedMentions([]);
+    setMentionAllIntent(false);
     setAtBottom(true);
   }, [selectedChat?.id]);
 
@@ -1285,6 +1321,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       if (sentMessage?.id) addIncomingMessage(sentMessage);
       setStickerPanelOpen(false);
       setReplyTo(null);
+      setMentionAllIntent(false);
       void loadChats();
       window.requestAnimationFrame(() => textAreaRef.current?.focus());
     } catch (requestError) {
@@ -1606,12 +1643,17 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         }
         if (isActive()) void confirmRead(conversationId);
       }
-      // Suena si no estás leyendo esa conversación con la ventana activa o si
-      // el mensaje te menciona. Las menciones propias nunca suenan.
+      // Las menciones personales o globales suenan con el tono largo aunque se
+      // esté leyendo ese chat; el resto usa el tono normal sólo fuera del chat
+      // activo. Los mensajes propios nunca suenan.
       const readingThisChat = selectedChat?.id === conversationId && isActive();
       const ownMessage = event.message?.user_id === userId;
       const mentionedMe = Boolean(event.message?.mentions?.some((mention) => mention.id === userId));
-      if (!ownMessage && (mentionedMe || !readingThisChat)) playNotificationSound();
+      const mentionAll = event.message?.mention_all === true;
+      if (!ownMessage) {
+        if (mentionedMe || mentionAll) playMentionSound();
+        else if (!readingThisChat) playNotificationSound();
+      }
       if (typeof event.unread_count === "number") applyReadCount(conversationId, event.unread_count);
       void loadChats();
     };
@@ -1940,39 +1982,67 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       setComposerError("Los mensajes de una sola vez sólo permiten texto o una imagen JPEG, PNG o WebP.");
       return;
     }
+    const activeGroup = selectedChat.is_group && !selectedChat.archived_at;
     const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
+    const mentionAll = Boolean(activeGroup && mentionAllIntent && textContainsMentionAllToken(text));
+    const uploadMentions = mentionIds.length ? mentionIds : undefined;
     setSending(true); setComposerError(null); setUploadProgress(selectedFile ? 0 : null);
     try {
       let sentMessage: Message;
       if (selectedFile) {
-        sentMessage = viewOnce
-          ? await uploadMessageAttachment(
-            selectedChat.id,
-            selectedFile,
-            text,
-            replyTo?.id,
-            setUploadProgress,
-            mentionIds.length ? mentionIds : undefined,
-            true,
-          )
-          : await uploadMessageAttachment(
-            selectedChat.id,
-            selectedFile,
-            text,
-            replyTo?.id,
-            setUploadProgress,
-            mentionIds.length ? mentionIds : undefined,
-          );
+        if (mentionAll) {
+          sentMessage = viewOnce
+            ? await uploadMessageAttachment(
+              selectedChat.id,
+              selectedFile,
+              text,
+              replyTo?.id,
+              setUploadProgress,
+              uploadMentions,
+              true,
+              true,
+            )
+            : await uploadMessageAttachment(
+              selectedChat.id,
+              selectedFile,
+              text,
+              replyTo?.id,
+              setUploadProgress,
+              uploadMentions,
+              false,
+              true,
+            );
+        } else {
+          sentMessage = viewOnce
+            ? await uploadMessageAttachment(
+              selectedChat.id,
+              selectedFile,
+              text,
+              replyTo?.id,
+              setUploadProgress,
+              uploadMentions,
+              true,
+            )
+            : await uploadMessageAttachment(
+              selectedChat.id,
+              selectedFile,
+              text,
+              replyTo?.id,
+              setUploadProgress,
+              uploadMentions,
+            );
+        }
       } else {
         const payload: SendMessageResponse = { content: text, type: "text" };
         if (replyTo) payload.reply_to_message_id = replyTo.id;
         if (mentionIds.length) payload.mentions = mentionIds;
+        if (mentionAll) payload.mention_all = true;
         if (viewOnce) payload.view_once = true;
         sentMessage = await sendMessage(selectedChat.id, payload);
       }
       if (sentMessage?.id) addIncomingMessage(sentMessage);
       setComposer(""); setSelectedFile(null); setReplyTo(null); setUploadProgress(null);
-      setSelectedMentions([]); setMentionTrigger(null);
+      setSelectedMentions([]); setMentionAllIntent(false); setMentionTrigger(null);
       if (viewOnce) setViewOnce(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
       // Al primer mensaje el chat deja de estar vacío y debe aparecer en la lista.
@@ -1996,25 +2066,40 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       throw new Error("Los mensajes de una sola vez sólo permiten texto o una imagen.");
     }
     const text = composer.trim();
+    const activeGroup = selectedChat.is_group && !selectedChat.archived_at;
     const mentionIds = selectedChat.is_group ? mentionIdsStillPresent(text, selectedMentions) : [];
+    const mentionAll = Boolean(activeGroup && mentionAllIntent && textContainsMentionAllToken(text));
+    const uploadMentions = mentionIds.length ? mentionIds : undefined;
     setSending(true);
     setComposerError(null);
     setUploadProgress(0);
     setDownloadingError(null);
     try {
-      const sentMessage = await uploadMessageAttachment(
-        selectedChat.id,
-        file,
-        text,
-        replyTo?.id,
-        setUploadProgress,
-        mentionIds.length ? mentionIds : undefined,
-      );
+      const sentMessage = mentionAll
+        ? await uploadMessageAttachment(
+          selectedChat.id,
+          file,
+          text,
+          replyTo?.id,
+          setUploadProgress,
+          uploadMentions,
+          false,
+          true,
+        )
+        : await uploadMessageAttachment(
+          selectedChat.id,
+          file,
+          text,
+          replyTo?.id,
+          setUploadProgress,
+          uploadMentions,
+        );
       if (sentMessage?.id) addIncomingMessage(sentMessage);
       setComposer("");
       setReplyTo(null);
       setUploadProgress(null);
       setSelectedMentions([]);
+      setMentionAllIntent(false);
       setMentionTrigger(null);
       void loadChats();
     } catch (requestError) {
@@ -2057,13 +2142,19 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (nextTrigger) setMentionActiveIndex(0);
   };
 
-  const selectMention = (person: ChatParticipant) => {
-    if (!mentionTrigger) return;
-    replaceComposerRange(mentionTrigger.start, mentionTrigger.end, `@${person.name} `);
-    setSelectedMentions((previous) => {
-      const withoutPerson = previous.filter((mention) => mention.id !== person.id);
-      return [...withoutPerson, { id: person.id, name: person.name }];
-    });
+  const selectMention = (candidate: MentionCandidate | undefined) => {
+    if (!mentionTrigger || !candidate) return;
+    if (candidate.kind === "all") {
+      replaceComposerRange(mentionTrigger.start, mentionTrigger.end, "@todos ");
+      setMentionAllIntent(true);
+    } else {
+      const person = candidate.person;
+      replaceComposerRange(mentionTrigger.start, mentionTrigger.end, `@${person.name} `);
+      setSelectedMentions((previous) => {
+        const withoutPerson = previous.filter((mention) => mention.id !== person.id);
+        return [...withoutPerson, { id: person.id, name: person.name }];
+      });
+    }
     setMentionTrigger(null);
     setMentionActiveIndex(0);
   };
@@ -2189,14 +2280,20 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   };
 
   const selectedIds = useMemo(() => new Set(groupSelection), [groupSelection]);
-  // Sólo grupos activos y miembros distintos del autor, filtrados por prefijo.
-  const mentionCandidates = useMemo(() => {
+  // Sólo grupos activos: opción global @todos para cualquier miembro y
+  // miembros distintos del autor, filtrados por prefijo.
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
     if (!selectedChat?.is_group || selectedChat.archived_at || !mentionTrigger) return [];
     const query = mentionTrigger.query.toLocaleLowerCase("es");
-    return selectedChat.participants
+    const normalizedQuery = normalizeMentionQuery(mentionTrigger.query);
+    const people: MentionCandidate[] = selectedChat.participants
       .filter((person) => person.id !== userId)
       .filter((person) => person.name.toLocaleLowerCase("es").startsWith(query))
-      .slice(0, 8);
+      .slice(0, 8)
+      .map((person) => ({ kind: "person" as const, person }));
+    return "todos".startsWith(normalizedQuery)
+      ? [{ kind: "all" as const }, ...people]
+      : people;
   }, [selectedChat, userId, mentionTrigger]);
   const mentionListOpen = Boolean(mentionTrigger && mentionCandidates.length > 0);
   const activeMentionIndex = mentionCandidates.length
@@ -2258,7 +2355,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         {!connected && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Sin conexión en tiempo real. Se actualizará al reconectar.</p>}
         {search.trim() ? <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2" aria-live="polite">
           {searching && <p role="status" className="p-3 text-sm text-muted-foreground">Buscando…</p>}
-          {searchError && <div className="p-3"><p role="alert" className="text-sm">{searchError}</p><Button variant="link" onClick={() => setSearch(`${search} `)}>Reintentar búsqueda</Button></div>}
+          {searchError && <div className="p-3"><p role="alert" className="text-sm">{searchError}</p><Button variant="link" onClick={() => retryOrLogin(() => setSearch(`${search} `))}>Reintentar búsqueda</Button></div>}
           {!searching && !searchError && searchResults.length === 0 && <p className="p-3 text-sm text-muted-foreground">No encontramos personas con esa búsqueda.</p>}
           <ul className="divide-y divide-border/50">{searchResults.map((person) => <li key={person.id}><button type="button" className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => void selectPerson(person)}>
             <ProtectedAvatar scope="user" resourceId={person.id} avatarUrl={person.avatar_url} className="h-11 w-11" fallback={person.name.slice(0, 1)} />
@@ -2266,7 +2363,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           </button></li>)}</ul>
         </div> : <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           {loadingChats && <p role="status" className="p-3 text-sm text-muted-foreground">Cargando conversaciones…</p>}
-          {chatsError && <div className="p-3"><p role="alert" className="text-sm">{chatsError}</p><Button variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar</Button></div>}
+          {chatsError && <div className="p-3"><p role="alert" className="text-sm">{chatsError}</p><Button variant="link" onClick={() => retryOrLogin(() => void retryInitialTransferHydration())}>Reintentar</Button></div>}
           {!loadingChats && !chatsError && chats.length === 0 && <div className="px-4 py-10 text-center"><AppIcon name="conversacion" className="mx-auto mb-3 h-11 w-11" /><p className="font-medium">Aún no tienes conversaciones</p><p className="mt-1 text-sm text-muted-foreground">Busca a una persona o crea un grupo para empezar.</p></div>}
           <ul className="divide-y divide-border/50">{chats.map((chat) => {
             const other = chat.participants.find((person) => person.id !== userId);
@@ -2281,7 +2378,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                   {time && <span className="shrink-0 text-[11px] text-muted-foreground">{time}</span>}
                 </span>
                 <span className="mt-0.5 flex items-center justify-between gap-2">
-                  <span className="block min-w-0 flex-1 truncate text-xs text-muted-foreground">{preview}</span>
+                  <span className="block min-w-0 flex-1 truncate text-xs text-muted-foreground">{renderFlagEmojis(preview)}</span>
                   {chat.unread_count > 0 && <Badge aria-label={`${chat.unread_count} mensajes sin leer`} className="h-5 min-w-5 justify-center rounded-full px-1.5 text-[11px]">{chat.unread_count}</Badge>}
                 </span>
               </span>
@@ -2304,7 +2401,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           </div>
         </div>}
         {transferNotice && <p role="status" className="border-b bg-emerald-50 px-4 py-2 text-sm text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">{transferNotice}</p>}
-        {transferError && <div className="border-b bg-destructive/5 px-4 py-2 text-sm"><p role="alert">{transferError}</p>{userId && initialHydratedUserIdRef.current !== userId && <Button type="button" variant="link" onClick={() => void retryInitialTransferHydration()}>Reintentar sincronización</Button>}</div>}
+        {transferError && <div className="border-b bg-destructive/5 px-4 py-2 text-sm"><p role="alert">{transferError}</p>{userId && initialHydratedUserIdRef.current !== userId && <Button type="button" variant="link" onClick={() => retryOrLogin(() => void retryInitialTransferHydration())}>Reintentar sincronización</Button>}</div>}
         {selectedChat ? <>
           <header className="flex items-center justify-between gap-3 border-b bg-card px-3 py-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-3">
@@ -2350,7 +2447,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 className="min-w-0 flex-1 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
               >
                 <span className="block truncate text-xs font-semibold">Fijado · {pinnedAuthor}</span>
-                <span className="block truncate text-xs text-muted-foreground">{pinnedExcerpt}</span>
+                <span className="block truncate text-xs text-muted-foreground">{renderFlagEmojis(pinnedExcerpt)}</span>
               </button>
               {canPin && (
                 <Button
@@ -2370,7 +2467,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           <ScrollArea ref={messagesScrollRef} className="min-h-0 flex-1">
             <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col gap-3 p-4 sm:p-6" aria-live="polite" aria-relevant="additions text">
               {loadingMessages && <p role="status" className="py-8 text-center text-sm text-muted-foreground">Cargando mensajes…</p>}
-              {messageError && <div className="rounded-lg border border-destructive/40 p-4 text-center"><p role="alert" className="text-sm">{messageError}</p><Button className="mt-3" variant="outline" onClick={() => void loadConversation(selectedChat)}>Reintentar</Button></div>}
+              {messageError && <div className="rounded-lg border border-destructive/40 p-4 text-center"><p role="alert" className="text-sm">{messageError}</p><Button className="mt-3" variant="outline" onClick={() => retryOrLogin(() => void loadConversation(selectedChat))}>Reintentar</Button></div>}
               {!loadingMessages && !messageError && messages.length === 0 && <p className="py-12 text-center text-sm text-muted-foreground">Todavía no hay mensajes. Puedes iniciar la conversación.</p>}
               {!loadingMessages && !messageError && messages.length > 0 && (
                 <div className="flex flex-col items-center gap-1 py-1">
@@ -2428,7 +2525,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                   >
                     {!own && <p className="mb-1 text-xs font-semibold">{message.user?.name ?? "Participante"}</p>}
                     {message.reply_to_message_id && <button type="button" onClick={() => quoted && moveToMessage(quoted.id)} className={`mb-2 block w-full rounded-md border-l-2 px-2 py-1 text-left text-xs ${stickerMessage ? "border-primary bg-background/70" : own ? "border-primary-foreground/60 bg-primary-foreground/10" : "border-primary bg-background/70"}`}>
-                      {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{quotedText}</span></> : <span>Mensaje citado no disponible</span>}
+                      {quoteAvailable ? <><span className="block font-semibold">{quotedAuthor}</span><span className="line-clamp-2">{renderFlagEmojis(quotedText)}</span></> : <span>Mensaje citado no disponible</span>}
                     </button>}
                     {isViewOnce ? (
                       own ? (
@@ -2475,7 +2572,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                       )
                     ) : (
                       <>
-                        {message.content && <p className="whitespace-pre-wrap break-words text-sm">{renderMessageContent(message.content, message.mentions, own)}</p>}
+                        {message.content && <p className="whitespace-pre-wrap break-words text-sm">{renderMessageContent(message.content, message.mentions, own, message.mention_all === true)}</p>}
                         {(() => {
                           const mime = message.attachment?.mime_type ?? "";
                           // El MIME manda: cubre mensajes antiguos guardados como `file` y audios subidos.
@@ -2616,7 +2713,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
           </div>
           {downloadingError && <p role="alert" className="border-t px-4 py-2 text-sm text-destructive">{downloadingError}</p>}
           {archived ? <div className="border-t bg-card p-4"><p className="text-center text-sm text-muted-foreground">Este grupo está archivado. El historial y los archivos siguen disponibles en modo de lectura.</p></div> : <form onSubmit={handleSend} className="relative border-t bg-card p-3 sm:p-4">
-            {replyTo && <div className="mb-2 flex items-start justify-between gap-3 rounded-md border-l-2 border-primary bg-muted/50 p-2 text-sm"><div className="min-w-0"><p className="font-medium">Respondiendo a {replyTo.user?.name ?? "participante"}</p><p className="truncate text-muted-foreground">{replyTo.view_once ? "Mensaje de una sola vez" : (replyTo.content || "Archivo adjunto")}</p></div><Button type="button" size="icon" variant="ghost" aria-label="Cancelar respuesta" onClick={() => setReplyTo(null)}><X className="h-4 w-4" /></Button></div>}
+            {replyTo && <div className="mb-2 flex items-start justify-between gap-3 rounded-md border-l-2 border-primary bg-muted/50 p-2 text-sm"><div className="min-w-0"><p className="font-medium">Respondiendo a {replyTo.user?.name ?? "participante"}</p><p className="truncate text-muted-foreground">{replyTo.view_once ? "Mensaje de una sola vez" : (replyTo.content ? renderFlagEmojis(replyTo.content) : "Archivo adjunto")}</p></div><Button type="button" size="icon" variant="ghost" aria-label="Cancelar respuesta" onClick={() => setReplyTo(null)}><X className="h-4 w-4" /></Button></div>}
             {selectedFile && <div className="mb-2 flex items-start gap-3 rounded-md border bg-muted/40 p-2 text-sm">
               {selectedFile.type.startsWith("image/") && previewUrl ? (
                 <img src={previewUrl} alt={`Vista previa de ${selectedFile.name}`} className="h-20 w-20 flex-shrink-0 rounded-md object-cover" />
@@ -2678,8 +2775,15 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 <Button type="button" variant="ghost" size="icon" className="h-8 w-8 rounded-full" aria-label="Adjuntar un archivo" disabled={sending || Boolean(selectedFile)} onClick={() => fileInputRef.current?.click()}><ImagePlus className="h-4 w-4" aria-hidden="true" /></Button>
                 <div className="relative" ref={emojiPanelRef}>
                   <Button type="button" variant="ghost" size="icon" className="h-8 w-8 rounded-full" aria-expanded={emojiOpen} aria-haspopup="dialog" aria-label="Insertar emoji" onClick={() => setEmojiOpen((open) => !open)}><span aria-hidden="true" className="text-base">😊</span></Button>
-                  {emojiOpen && <div role="dialog" aria-label="Selector de emojis" className="absolute bottom-12 left-0 z-30 grid w-52 grid-cols-4 gap-1 rounded-lg border bg-popover p-2 shadow-lg">
-                    {EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`Insertar emoji ${emoji}`} className="rounded p-2 text-xl hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => insertEmoji(emoji)}>{emoji}</button>)}
+                  {emojiOpen && <div role="dialog" aria-label="Selector de emojis" className="absolute bottom-12 left-0 z-30 max-h-72 w-56 overflow-y-auto rounded-lg border bg-popover p-2 shadow-lg">
+                    {EMOJI_CATEGORIES.map((category) => (
+                      <section key={category.id} aria-labelledby={`composer-emoji-${category.id}`} className="mb-2 last:mb-0">
+                        <p id={`composer-emoji-${category.id}`} className="px-1 pb-1 text-xs font-semibold text-muted-foreground">{category.label}</p>
+                        <div className="grid grid-cols-5 gap-0.5">
+                          {category.emojis.map((emoji) => <button key={emoji} type="button" aria-label={`Insertar emoji ${emoji}`} className="rounded p-1.5 text-lg hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" onClick={() => insertEmoji(emoji)}><EmojiGlyph emoji={emoji} className="mx-auto block h-[1.1em] w-[1.45em] rounded-[2px] object-cover" /></button>)}
+                        </div>
+                      </section>
+                    ))}
                   </div>}
                 </div>
                 {/* La `key` remonta el grabador al cambiar de conversación: se
@@ -2705,7 +2809,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                   aria-haspopup="listbox"
                   aria-expanded={mentionListOpen}
                   aria-controls={mentionListOpen ? "mention-listbox" : undefined}
-                  aria-activedescendant={mentionListOpen ? `mention-option-${mentionCandidates[activeMentionIndex]?.id}` : undefined}
+                  aria-activedescendant={mentionListOpen ? `mention-option-${mentionCandidateOptionId(mentionCandidates[activeMentionIndex])}` : undefined}
                   className="max-h-40 min-h-10 w-full flex-1 resize-none overflow-y-hidden rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 />
                 {mentionListOpen && (
@@ -2715,28 +2819,48 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                     aria-label="Menciones"
                     className="absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto rounded-lg border bg-popover p-1 shadow-lg"
                   >
-                    {mentionCandidates.map((person, index) => (
-                      <button
-                        key={person.id}
-                        type="button"
-                        role="option"
-                        id={`mention-option-${person.id}`}
-                        aria-label={`Mencionar a ${person.name}`}
-                        aria-selected={index === activeMentionIndex}
-                        tabIndex={-1}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => selectMention(person)}
-                        className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${index === activeMentionIndex ? "bg-muted" : ""}`}
-                      >
-                        <ProtectedAvatar
-                          scope="user"
-                          resourceId={person.id}
-                          avatarUrl={person.avatar_url}
-                          className="h-7 w-7"
-                          fallback={person.name.slice(0, 1)}
-                        />
-                        <span className="truncate">{person.name}</span>
-                      </button>
+                    {mentionCandidates.map((candidate, index) => (
+                      candidate.kind === "all" ? (
+                        <button
+                          key="mention-all"
+                          type="button"
+                          role="option"
+                          id="mention-option-all"
+                          aria-label="Mencionar a todos"
+                          aria-selected={index === activeMentionIndex}
+                          tabIndex={-1}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => selectMention(candidate)}
+                          className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${index === activeMentionIndex ? "bg-muted" : ""}`}
+                        >
+                          <span className="min-w-0 truncate">
+                            <span className="font-semibold">Todos</span>
+                            <span className="text-muted-foreground"> (@todos) — Avisar a todo el grupo</span>
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          key={candidate.person.id}
+                          type="button"
+                          role="option"
+                          id={`mention-option-${candidate.person.id}`}
+                          aria-label={`Mencionar a ${candidate.person.name}`}
+                          aria-selected={index === activeMentionIndex}
+                          tabIndex={-1}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => selectMention(candidate)}
+                          className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${index === activeMentionIndex ? "bg-muted" : ""}`}
+                        >
+                          <ProtectedAvatar
+                            scope="user"
+                            resourceId={candidate.person.id}
+                            avatarUrl={candidate.person.avatar_url}
+                            className="h-7 w-7"
+                            fallback={candidate.person.name.slice(0, 1)}
+                          />
+                          <span className="truncate">{candidate.person.name}</span>
+                        </button>
+                      )
                     ))}
                   </div>
                 )}
