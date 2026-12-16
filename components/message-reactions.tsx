@@ -347,8 +347,8 @@ export function ReactionPicker({ ownerName, disabled, onSelect, onOpenChange, bo
         ref={triggerRef}
         type="button"
         variant="ghost"
-        size="sm"
-        className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+        size="icon"
+        className="h-7 w-7 text-inherit opacity-70 hover:opacity-100"
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Reaccionar a mensaje de ${ownerName}`}
@@ -356,7 +356,6 @@ export function ReactionPicker({ ownerName, disabled, onSelect, onOpenChange, bo
         onClick={() => (open ? close(false) : setOpen(true))}
       >
         <Smile className="h-4 w-4" aria-hidden="true" />
-        <span aria-hidden="true" className="hidden sm:inline">Reaccionar</span>
       </Button>
 
       {open && typeof document !== "undefined" && createPortal(

@@ -38,7 +38,7 @@ export const initializeEcho = (): Echo<"reverb"> | null => {
   // Reverb escucha en el mismo host que la página; `localhost` configurado
   // sólo sería válido en el equipo servidor, no en clientes de la LAN.
   const wsHost = resolveBrowserHost(process.env.NEXT_PUBLIC_REVERB_HOST || null, window.location.hostname);
-  const wsPort = parseInt(process.env.NEXT_PUBLIC_REVERB_PORT || "8080", 10);
+  const wsPort = parseInt(process.env.NEXT_PUBLIC_REVERB_PORT || "8011", 10);
 
   const pusher = new Pusher(process.env.NEXT_PUBLIC_REVERB_APP_KEY || "", {
     wsHost,

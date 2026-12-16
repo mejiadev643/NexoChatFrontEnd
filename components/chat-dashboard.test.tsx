@@ -390,7 +390,7 @@ describe("panel de conversaciones", () => {
     expect(chatHeader).not.toBeNull();
     // La cabecera muestra el respaldo REST y la conexión propia va etiquetada.
     expect(within(chatHeader as HTMLElement).getByText(/Desconectado/)).toBeInTheDocument();
-    expect(screen.getByText(/Tu conexión: Conectado/)).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Tu conexión: Conectado" })).toBeInTheDocument();
 
     act(() => presenceHandlers.get("here")?.([{ id: 1, name: "Cuenta" }]));
     act(() => presenceHandlers.get("joining")?.({ id: 8, name: "Ana Prueba" }));
@@ -4157,5 +4157,593 @@ describe("panel de conversaciones", () => {
     expect(screen.getByText("Audio")).toBeInTheDocument();
     expect(screen.getByText("Documento")).toBeInTheDocument();
     expect(screen.getByText("Sticker")).toBeInTheDocument();
+  });
+
+  it("abre un chat con no leídos desde el primer no leído, encadena after_id, pide contexto y no marca lectura al abrir", async () => {
+    const unreadChat = { ...directChat, unread_count: 3 };
+    const firstPage = pageOf(101, 50);
+    const nextPage = pageOf(151, 2);
+    const contextMessage = sampleMessage({ id: 100, content: "Contexto previo" });
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; afterId?: number; beforeId?: number; limit?: number }) => {
+      if (options?.fromUnread) return firstPage;
+      if (options?.afterId === 150) return nextPage;
+      if (options?.beforeId === 101) return [contextMessage];
+      throw new Error("Llamada inesperada al flujo legado");
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const separator = await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    await screen.findByText("Contexto previo");
+
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(1, 10, { fromUnread: true, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(2, 10, { afterId: 150, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(3, 10, { beforeId: 101, limit: 1 });
+    expect(mocks.fetchMessages).toHaveBeenCalledTimes(3);
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("3 mensajes sin leer")).toBeInTheDocument();
+
+    // El separador queda después del contexto y justo antes del primer no leído.
+    const contextEl = document.getElementById("message-100")!;
+    const firstUnreadEl = document.getElementById("message-101")!;
+    expect(contextEl.compareDocumentPosition(separator) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(separator.compareDocumentPosition(firstUnreadEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(separator).getByRole("button", { name: "Nuevos mensajes no leídos" })).toBeInTheDocument();
+  });
+
+  it("posiciona el scroll inicial cerca del separador y no al final", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    const initial = deferred<Message[]>();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation((_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return initial.promise;
+      if (options?.beforeId) return Promise.resolve([sampleMessage({ id: 43, content: "Contexto" })]);
+      return Promise.resolve([]);
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const rect = (top: number, height: number) => ({
+        top, bottom: top + height, left: 0, right: 0, width: 0, height, x: 0, y: top, toJSON: () => ({}),
+      }) as DOMRect;
+      if (this.hasAttribute("data-unread-divider")) return rect(200, 30);
+      if (this.getAttribute("data-slot") === "scroll-area-viewport") return rect(0, 300);
+      return rect(0, 0);
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Cargando mensajes…");
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true, configurable: true });
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+
+    await act(async () => { initial.resolve([sampleMessage({ id: 44, content: "No leído" })]); });
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+
+    // 200 (offset del separador) - 8 de margen.
+    expect(scrollTo).toHaveBeenCalledWith({ top: 192, behavior: "auto" });
+    expect(scrollTo).not.toHaveBeenCalledWith({ top: 1000, behavior: "auto" });
+    expect(scrollTo).not.toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+    expect(mocks.read).not.toHaveBeenCalled();
+    rectSpy.mockRestore();
+  });
+
+  it("concatena páginas desde el primer no leído sin duplicados y sin más historial con contexto vacío", async () => {
+    const unreadChat = { ...directChat, unread_count: 60 };
+    const secondPage = [
+      sampleMessage({ id: 150, content: "Mensaje 150" }),
+      ...pageOf(151, 49),
+    ];
+    const thirdPage = pageOf(200, 3);
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; afterId?: number; beforeId?: number }) => {
+      if (options?.fromUnread) return pageOf(101, 50);
+      if (options?.afterId === 150) return secondPage;
+      if (options?.afterId === 199) return thirdPage;
+      if (options?.beforeId === 101) return [];
+      return [];
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(1, 10, { fromUnread: true, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(2, 10, { afterId: 150, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(3, 10, { afterId: 199, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(4, 10, { beforeId: 101, limit: 1 });
+    expect(document.querySelectorAll("article[id^='message-']")).toHaveLength(102);
+    expect(screen.getAllByText("Mensaje 150")).toHaveLength(1);
+    expect(await screen.findByText("No hay más mensajes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cargar mensajes anteriores" })).not.toBeInTheDocument();
+  });
+
+  it("cae al flujo legado si from_unread devuelve vacío", async () => {
+    const unreadChat = { ...directChat, unread_count: 2 };
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean }) => {
+      if (options?.fromUnread) return [];
+      return [sampleMessage({ id: 44, content: "Mensaje original" })];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Mensaje original");
+
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(1, 10, { fromUnread: true, limit: 50 });
+    expect(mocks.fetchMessages).toHaveBeenNthCalledWith(2, 10);
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledWith(10));
+    expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument();
+  });
+
+  it("al llegar al final del scroll descarta el separador, confirma lectura y actualiza el contador", async () => {
+    const unreadChat = { ...directChat, unread_count: 2 };
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído 1" }), sampleMessage({ id: 45, content: "No leído 2" })];
+      if (options?.beforeId === 44) return [sampleMessage({ id: 43, content: "Contexto" })];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 720, writable: true, configurable: true });
+    fireEvent.scroll(viewport);
+
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledWith(10);
+    await waitFor(() => expect(screen.queryByLabelText("2 mensajes sin leer")).not.toBeInTheDocument());
+    // Un scroll adicional no duplica la confirmación ni hace reaparecer el separador.
+    fireEvent.scroll(viewport);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument();
+    expect(mocks.fetchMessages).toHaveBeenCalledTimes(2);
+  });
+
+  it("pulsar el separador de no leídos baja al final, lo elimina y confirma lectura", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (options?.beforeId === 44) return [];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const separator = await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+
+    await user.click(within(separator).getByRole("button", { name: "Nuevos mensajes no leídos" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledWith(10);
+  });
+
+  it("el botón «Ir al último mensaje» con separador activo lo elimina y confirma lectura", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (options?.beforeId === 44) return [];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+
+    const jumpButton = await screen.findByRole("button", { name: "Ir al último mensaje" });
+    await user.click(jumpButton);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("cambiar de conversación limpia el separador de no leídos", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    const otherChat = {
+      ...directChat,
+      id: 11,
+      participants: [
+        { id: 1, name: "Cuenta", avatar_url: null },
+        { id: 9, name: "Luis", avatar_url: null },
+      ],
+    };
+    mocks.fetchChats.mockResolvedValue([unreadChat, otherChat]);
+    mocks.fetchMessages.mockImplementation(async (chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (chatId === 10 && options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (chatId === 10 && options?.beforeId === 44) return [];
+      if (chatId === 11) return [sampleMessage({ id: 70, conversation_id: 11, content: "Otro mensaje" })];
+      return [];
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+
+    await user.click(screen.getByRole("button", { name: /Luis/ }));
+    await screen.findByText("Otro mensaje");
+    expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument();
+  });
+
+  it("un mensaje nuevo con separador de no leídos activo no confirma lectura y prevalece el separador de no leídos", async () => {
+    const unreadChat = { ...directChat, unread_count: 2 };
+    const { echo, handlers } = makeEchoMock();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído 1" }), sampleMessage({ id: 45, content: "No leído 2" })];
+      if (options?.beforeId === 44) return [sampleMessage({ id: 43, content: "Contexto" })];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    mocks.echo.mockReturnValue(echo);
+    const realSetInterval = window.setInterval;
+    let readInterval: (() => void) | null = null;
+    vi.spyOn(window, "setInterval").mockImplementation(
+      ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 30_000 && typeof handler === "function") {
+          readInterval = handler as () => void;
+          return 0;
+        }
+        return realSetInterval(handler, timeout, ...args);
+      }) as typeof window.setInterval,
+    );
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    await waitFor(() => expect(handlers.has("user.1:.message.new")).toBe(true));
+
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10,
+      unread_count: 3,
+      message: sampleMessage({ id: 60, user_id: 8, content: "Mensaje entrante" }),
+    }));
+    expect(await screen.findByText("Mensaje entrante")).toBeInTheDocument();
+    expect(screen.getByRole("separator", { name: "Nuevos mensajes no leídos" })).toBeInTheDocument();
+    // Mientras el separador de no leídos siga activo no se duplica con el de
+    // «Mensajes nuevos» ni con la burbuja de conteo del botón flotante.
+    expect(screen.queryByRole("separator", { name: "Mensajes nuevos" })).not.toBeInTheDocument();
+    expect(screen.queryByText("1 mensaje nuevo")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ir al último mensaje" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /nuevos\)/ })).not.toBeInTheDocument();
+
+    // Ni el foco, ni el intervalo de 30 s ni el evento marcan lectura mientras
+    // el separador siga activo.
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(readInterval).not.toBeNull();
+    act(() => { readInterval?.(); });
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 720, writable: true, configurable: true });
+    fireEvent.scroll(viewport);
+
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("separator", { name: "Mensajes nuevos" })).not.toBeInTheDocument();
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledWith(10);
+  });
+
+  it("la reconexión durante la carga inicial de no leídos no llama al GET legado ni invalida la carga", async () => {
+    const unreadChat = { ...directChat, unread_count: 2 };
+    const { echo, connectionHandlers } = makeEchoMock();
+    const initial = deferred<Message[]>();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation((_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return initial.promise;
+      if (options?.beforeId) return Promise.resolve([]);
+      return Promise.reject(new Error("GET legado no permitido"));
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    mocks.echo.mockReturnValue(echo);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Cargando mensajes…");
+    await waitFor(() => expect(connectionHandlers.has("connected")).toBe(true));
+    act(() => { connectionHandlers.get("connected")?.(); });
+    await waitFor(() => expect(mocks.fetchChats).toHaveBeenCalledTimes(2));
+    // Sólo la petición from_unread en curso; ningún GET legado que marque lectura.
+    expect(mocks.fetchMessages).toHaveBeenCalledTimes(1);
+    expect(mocks.fetchMessages).toHaveBeenCalledWith(10, { fromUnread: true, limit: 50 });
+
+    await act(async () => { initial.resolve([sampleMessage({ id: 44, content: "No leído" })]); });
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    // Al descartar el separador la supresión no queda atascada: confirma lectura.
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 720, writable: true, configurable: true });
+    fireEvent.scroll(viewport);
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(1));
+    expect(mocks.read).toHaveBeenCalledWith(10);
+  });
+
+  it("un mensaje propio con separador activo lo elimina, baja al final y confirma lectura", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    const { echo, handlers } = makeEchoMock();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (options?.beforeId === 44) return [];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    mocks.echo.mockReturnValue(echo);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    await waitFor(() => expect(handlers.has("user.1:.message.new")).toBe(true));
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true, configurable: true });
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10,
+      message: sampleMessage({
+        id: 60,
+        user_id: 1,
+        user: { id: 1, name: "Cuenta" },
+        content: "Mensaje propio",
+      }),
+    }));
+
+    await waitFor(() => expect(document.getElementById("message-60")).toBeInTheDocument());
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledWith(10));
+  });
+
+  it("muestra las acciones del mensaje y la conexión sólo con iconos accesibles", async () => {
+    const ownMessage = sampleMessage({
+      id: 44,
+      user_id: 1,
+      user: { id: 1, name: "Cuenta" },
+      content: "Mensaje propio reciente",
+      created_at: new Date(Date.now() - 30_000).toISOString(),
+    });
+    mocks.fetchChats.mockResolvedValue([directChat]);
+    mocks.fetchMessages.mockResolvedValue([ownMessage]);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Mensaje propio reciente");
+    const labels = [
+      "Reaccionar a mensaje de Cuenta",
+      "Editar mensaje de Cuenta",
+      "Fijar mensaje de Cuenta",
+      "Responder a Cuenta",
+    ];
+    for (const label of labels) {
+      const button = screen.getByRole("button", { name: label });
+      expect(button).toHaveTextContent("");
+      expect(button.querySelector("svg")).not.toBeNull();
+      expect(button.className).toContain("h-7");
+      expect(button.className).toContain("w-7");
+    }
+    const connection = screen.getByLabelText(/Tu conexión: (Conectado|Desconectado)/);
+    expect(connection).toHaveTextContent("");
+    expect(connection.querySelector("svg")).not.toBeNull();
+    expect(screen.queryByText(/Tu conexión:/)).not.toBeInTheDocument();
+  });
+
+  it("conserva un mensaje entrante recibido durante la carga encadenada de no leídos", async () => {
+    const unreadChat = { ...directChat, unread_count: 52 };
+    const { echo, handlers } = makeEchoMock();
+    const afterPending = deferred<Message[]>();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation((_chatId: number, options?: { fromUnread?: boolean; afterId?: number; beforeId?: number }) => {
+      if (options?.fromUnread) return Promise.resolve(pageOf(101, 50));
+      if (options?.afterId === 150) return afterPending.promise;
+      if (options?.beforeId === 101) return Promise.resolve([]);
+      return Promise.resolve([]);
+    });
+    mocks.echo.mockReturnValue(echo);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await waitFor(() => expect(mocks.fetchMessages).toHaveBeenCalledWith(10, { afterId: 150, limit: 50 }));
+    await waitFor(() => expect(handlers.has("user.1:.message.new")).toBe(true));
+
+    act(() => handlers.get("user.1:.message.new")?.({
+      conversation_id: 10,
+      message: sampleMessage({ id: 999, user_id: 8, content: "Entrante durante carga" }),
+    }));
+    expect(within(document.getElementById("message-999") as HTMLElement).getByText("Entrante durante carga")).toBeInTheDocument();
+
+    await act(async () => { afterPending.resolve(pageOf(151, 2)); });
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    expect(within(document.getElementById("message-999") as HTMLElement).getByText("Entrante durante carga")).toBeInTheDocument();
+    expect(document.getElementById("message-999")).toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalled();
+  });
+
+  it("un chat archivado con no leídos usa el flujo legado sin separador", async () => {
+    const archivedChat = { ...directChat, unread_count: 3, archived_at: "2026-01-02T00:00:00Z" };
+    mocks.fetchChats.mockResolvedValue([archivedChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean }) => {
+      if (options?.fromUnread) throw new Error("No debe usar from_unread");
+      return [sampleMessage({ id: 44, content: "Mensaje archivado" })];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Mensaje archivado");
+    expect(mocks.fetchMessages).toHaveBeenCalledWith(10);
+    expect(mocks.fetchMessages).not.toHaveBeenCalledWith(10, expect.objectContaining({ fromUnread: true }));
+    expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledWith(10));
+  });
+
+  it("ignora eventos repetidos del scroll programático inicial y no descarta el separador", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    const initial = deferred<Message[]>();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation((_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return initial.promise;
+      if (options?.beforeId) return Promise.resolve([]);
+      return Promise.resolve([]);
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const rect = (top: number, height: number) => ({
+        top, bottom: top + height, left: 0, right: 0, width: 0, height, x: 0, y: top, toJSON: () => ({}),
+      }) as DOMRect;
+      if (this.hasAttribute("data-unread-divider")) return rect(200, 30);
+      if (this.getAttribute("data-slot") === "scroll-area-viewport") return rect(0, 300);
+      return rect(0, 0);
+    });
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    await screen.findByText("Cargando mensajes…");
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true, configurable: true });
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+    await act(async () => { initial.resolve([sampleMessage({ id: 44, content: "No leído" })]); });
+    await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    expect(scrollTo).toHaveBeenCalledWith({ top: 192, behavior: "auto" });
+    rectSpy.mockRestore();
+
+    // Varios eventos en la misma posición programática no cuentan como scroll real.
+    viewport.scrollTop = 192;
+    fireEvent.scroll(viewport);
+    fireEvent.scroll(viewport);
+    expect(screen.getByRole("separator", { name: "Nuevos mensajes no leídos" })).toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    // Al bajar de verdad al final sí se descarta y confirma lectura.
+    viewport.scrollTop = 720;
+    fireEvent.scroll(viewport);
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("con contenido sin scroll posible el separador permanece hasta pulsarlo", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (options?.beforeId === 44) return [];
+      return [];
+    });
+    mocks.read.mockResolvedValue({ unread_count: 0 });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const separator = await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    Object.defineProperty(viewport, "scrollHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(viewport, "scrollTop", { value: 0, writable: true, configurable: true });
+
+    // Un movimiento pequeño sin scroll real al final no descarta el separador.
+    viewport.scrollTop = 5;
+    fireEvent.scroll(viewport);
+    expect(screen.getByRole("separator", { name: "Nuevos mensajes no leídos" })).toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    const scrollTo = vi.fn();
+    Object.defineProperty(viewport, "scrollTo", { value: scrollTo, configurable: true });
+    await user.click(within(separator).getByRole("button", { name: "Nuevos mensajes no leídos" }));
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "Nuevos mensajes no leídos" })).not.toBeInTheDocument());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledWith(10);
+  });
+
+  it("deduplica POST /read en vuelo entre el descarte del separador y el foco", async () => {
+    const unreadChat = { ...directChat, unread_count: 1 };
+    const readPending = deferred<{ unread_count: number }>();
+    mocks.fetchChats.mockResolvedValue([unreadChat]);
+    mocks.fetchMessages.mockImplementation(async (_chatId: number, options?: { fromUnread?: boolean; beforeId?: number }) => {
+      if (options?.fromUnread) return [sampleMessage({ id: 44, content: "No leído" })];
+      if (options?.beforeId === 44) return [];
+      return [];
+    });
+    mocks.read.mockReturnValue(readPending.promise);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<ChatDashboard onLogout={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /Ana Prueba/ }));
+    const separator = await screen.findByRole("separator", { name: "Nuevos mensajes no leídos" });
+    await user.click(within(separator).getByRole("button", { name: "Nuevos mensajes no leídos" }));
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+
+    // Mientras el POST sigue en vuelo, foco y visibilidad no lanzan otro.
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+
+    await act(async () => { readPending.resolve({ unread_count: 0 }); });
+    await waitFor(() => expect(screen.queryByLabelText(/mensajes sin leer/)).not.toBeInTheDocument());
   });
 });

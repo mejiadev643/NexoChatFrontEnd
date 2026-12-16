@@ -2,7 +2,7 @@
 
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, Download, Eye, FilePlus2, ImagePlus, Lock, Pin, PinOff, Plus, Send, Sticker as StickerIcon, Trash2, Users, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, Download, Eye, FilePlus2, ImagePlus, Lock, Pencil, Pin, PinOff, Plus, Reply, Send, Sticker as StickerIcon, Trash2, Users, Wifi, WifiOff, X } from "lucide-react";
 import AppIcon from "./app-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -407,6 +407,22 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const [soundEnabled, setSoundEnabled] = useState(true);
   // Primer mensaje recibido mientras se leía historial: separador «mensajes nuevos».
   const [newMessagesMarker, setNewMessagesMarker] = useState<{ messageId: number; count: number } | null>(null);
+  // Separador de no leídos (spec 020): se muestra antes del primer no leído al
+  // abrir un chat con `unread_count > 0` y se descarta al llegar al final.
+  const [unreadSeparator, setUnreadSeparator] = useState<{ firstUnreadId: number } | null>(null);
+  const unreadSeparatorRef = useRef<{ firstUnreadId: number } | null>(null);
+  const unreadScrollPendingRef = useRef(false);
+  // Chat cuyo primer no leído se está cargando: suprime lecturas automáticas.
+  const unreadLoadingChatIdRef = useRef<number | null>(null);
+  // Petición dueña de la carga de no leídos para limpiar el flag sólo si sigue vigente.
+  const unreadLoadingRequestRef = useRef<number | null>(null);
+  // Evita dos POST /read simultáneos para la misma conversación.
+  const readInFlightRef = useRef(new Map<number, { version: number; sequence: number }>());
+  const unreadSeparatorDismissedRef = useRef(false);
+  const unreadDividerRef = useRef<HTMLDivElement>(null);
+  const dismissUnreadSeparatorRef = useRef<((conversationId: number) => Promise<void> | void) | null>(null);
+  // Scroll programático inicial: evita interpretar su evento como scroll real.
+  const programmaticScrollTopRef = useRef<number | null>(null);
   const pendingComposerCaretRef = useRef<number | null>(null);
   // Evita pedir historial de forma concurrente o repetida tras agotarlo.
   const hasMoreHistoryRef = useRef(true);
@@ -442,9 +458,16 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   const readRequestSequencesRef = useRef(new Map<number, number>());
   const reactionBusyRef = useRef(new Set<number>());
   const isActive = useCallback(() => document.visibilityState === "visible" && document.hasFocus(), []);
+  // Mientras el separador de no leídos está activo (o cargando el chat con
+  // no leídos) no se confirma lectura desde foco, intervalo, refresco ni eventos.
+  const shouldSuppressAutoRead = useCallback((conversationId: number) => (
+    unreadLoadingChatIdRef.current === conversationId
+    || (unreadSeparatorRef.current !== null && selectedChatRef.current?.id === conversationId)
+  ), []);
   selectedChatRef.current = selectedChat;
   messagesRef.current = messages;
   viewOnceModalRef.current = viewOnceModal;
+  unreadSeparatorRef.current = unreadSeparator;
 
   // Presencia ajena: el Set del canal `online` es la fuente de verdad una vez
   // llega `here`; antes se conserva el `is_online` que devolvió la API.
@@ -803,34 +826,100 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     if (growth !== 0) viewport.scrollTop = pending.top + growth;
   }, [messages, getMessagesViewport]);
 
+  // Al abrir con separador de no leídos, coloca el viewport cerca del
+  // separador (no al final) una vez renderizado el separador.
+  useLayoutEffect(() => {
+    if (!unreadScrollPendingRef.current || !unreadSeparator) return;
+    if (unreadSeparatorDismissedRef.current) return;
+    const viewport = getMessagesViewport();
+    const divider = unreadDividerRef.current;
+    if (!viewport || !divider) return;
+    unreadScrollPendingRef.current = false;
+    autoScrollRef.current = false;
+    setAtBottom(false);
+    const viewportRect = viewport.getBoundingClientRect();
+    const dividerRect = divider.getBoundingClientRect();
+    const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    // Margen pequeño para que el separador quede cerca del inicio visible.
+    const desiredTop = viewport.scrollTop + (dividerRect.top - viewportRect.top) - 8;
+    const targetTop = Math.min(maxScroll, Math.max(0, desiredTop));
+    programmaticScrollTopRef.current = targetTop;
+    // jsdom no implementa Element.scrollTo; en navegador se usa behavior auto.
+    if (typeof viewport.scrollTo === "function") {
+      viewport.scrollTo({ top: targetTop, behavior: "auto" });
+    } else {
+      viewport.scrollTop = targetTop;
+    }
+  }, [messages, unreadSeparator, getMessagesViewport]);
+
   useEffect(() => {
     const viewport = getMessagesViewport();
     if (!viewport) return;
     const updateAutoScroll = () => {
       const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
       const nextAtBottom = distance <= 80;
+      const canScroll = viewport.scrollHeight - viewport.clientHeight > 80;
+      if (unreadSeparatorRef.current) {
+        // Con el separador activo no se auto-desplaza; sólo un scroll real
+        // hasta el final (con scroll posible) lo descarta y confirma lectura.
+        if (nextAtBottom && canScroll) {
+          const currentChatId = selectedChatRef.current?.id;
+          autoScrollRef.current = true;
+          setAtBottom(true);
+          setNewMessagesMarker(null);
+          if (currentChatId) void dismissUnreadSeparatorRef.current?.(currentChatId);
+          return;
+        }
+        autoScrollRef.current = false;
+        setAtBottom(false);
+        return;
+      }
       autoScrollRef.current = nextAtBottom;
       setAtBottom(nextAtBottom);
       if (nextAtBottom) setNewMessagesMarker(null);
     };
     // Sólo en un scroll real: al montar no se pide historial automáticamente.
     const handleScroll = () => {
+      // Mientras el scrollTop siga en la posición programática inicial se
+      // ignoran sus eventos (pueden llegar repetidos); sólo al cambiar >1px
+      // se interpreta como scroll real de la persona.
+      if (programmaticScrollTopRef.current !== null) {
+        if (Math.abs(viewport.scrollTop - programmaticScrollTopRef.current) <= 1) return;
+        programmaticScrollTopRef.current = null;
+      }
       updateAutoScroll();
       if (viewport.scrollTop <= HISTORY_SCROLL_THRESHOLD) loadEarlierRef.current?.();
     };
-    updateAutoScroll();
+    // Con separador activo no se recalcula al montar: la posición inicial la
+    // fija el layout effect y no hay que marcar lectura.
+    if (!unreadSeparatorRef.current) updateAutoScroll();
     viewport.addEventListener("scroll", handleScroll, { passive: true });
     return () => viewport.removeEventListener("scroll", handleScroll);
   }, [getMessagesViewport, selectedChat?.id, loadingMessages]);
 
   // Al cambiar de conversación se descartan menciones pendientes de otra
-  // conversación y se restablece el estado del botón de scroll.
+  // conversación y se restablece el estado del botón de scroll. El separador
+  // de no leídos se limpia en `loadConversation` y al desmontar.
   useEffect(() => {
     setMentionTrigger(null);
     setSelectedMentions([]);
     setMentionAllIntent(false);
     setAtBottom(true);
   }, [selectedChat?.id]);
+
+  // Al desmontar se limpian refs del separador y se invalidan cargas en vuelo.
+  useEffect(() => () => {
+    unreadSeparatorRef.current = null;
+    unreadScrollPendingRef.current = false;
+    unreadLoadingChatIdRef.current = null;
+    unreadLoadingRequestRef.current = null;
+    readInFlightRef.current.clear();
+    unreadSeparatorDismissedRef.current = false;
+    programmaticScrollTopRef.current = null;
+    dismissUnreadSeparatorRef.current = null;
+    loadSequenceRef.current += 1;
+    earlierRequestSequenceRef.current += 1;
+  }, []);
 
   // La acción «Editar» desaparece en cuanto vence el plazo de 5 minutos. Se
   // programa un timeout para el próximo vencimiento en vez de refrescar cada
@@ -869,12 +958,24 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     const previousLastId = lastMessageIdRef.current;
     lastMessageIdRef.current = lastMessage.id;
     const ownMessage = lastMessage.user_id === userId;
-    // Carga inicial: mostrar el final sin animación.
+    // Carga inicial: mostrar el final sin animación salvo con separador de no
+    // leídos activo, que posiciona el layout effect cerca del separador.
     if (previousLastId === null) {
+      if (unreadSeparatorRef.current) return;
       scrollMessagesToBottom("auto");
       return;
     }
     if (lastMessage.id === previousLastId) return;
+    // Al enviar un mensaje propio se baja al final y se elimina el separador
+    // de no leídos (ya se está participando en la conversación actual).
+    if (unreadSeparatorRef.current) {
+      if (ownMessage) {
+        scrollMessagesToBottom();
+        const currentChatId = selectedChatRef.current?.id;
+        if (currentChatId) void dismissUnreadSeparatorRef.current?.(currentChatId);
+      }
+      return;
+    }
     if (ownMessage || autoScrollRef.current) scrollMessagesToBottom();
   }, [messages, userId, scrollMessagesToBottom]);
 
@@ -972,14 +1073,26 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
 
   const confirmRead = useCallback(async (conversationId: number) => {
     if (!isActive()) return;
-    const versionAtRequest = unreadVersionsRef.current.get(conversationId) ?? 0;
-    const requestSequence = (readRequestSequencesRef.current.get(conversationId) ?? 0) + 1;
-    readRequestSequencesRef.current.set(conversationId, requestSequence);
+    // Un único POST /read en vuelo por conversación: foco, intervalo, evento o
+    // descarte del separador pueden coincidir y no deben duplicarlo. Si otra
+    // llamada llega mientras tanto, se actualiza la versión esperada para que
+    // el resultado del POST siga siendo válido frente al estado local actual.
+    const inFlight = readInFlightRef.current.get(conversationId);
+    if (inFlight) {
+      inFlight.version = unreadVersionsRef.current.get(conversationId) ?? 0;
+      return;
+    }
+    const track = {
+      version: unreadVersionsRef.current.get(conversationId) ?? 0,
+      sequence: (readRequestSequencesRef.current.get(conversationId) ?? 0) + 1,
+    };
+    readRequestSequencesRef.current.set(conversationId, track.sequence);
+    readInFlightRef.current.set(conversationId, track);
     try {
       const result = await markMessagesAsRead(conversationId);
       if (
-        readRequestSequencesRef.current.get(conversationId) === requestSequence
-        && (unreadVersionsRef.current.get(conversationId) ?? 0) === versionAtRequest
+        readRequestSequencesRef.current.get(conversationId) === track.sequence
+        && (unreadVersionsRef.current.get(conversationId) ?? 0) === track.version
       ) {
         applyReadCount(conversationId, result.unread_count);
       }
@@ -988,14 +1101,60 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       const status = (requestError as { response?: { status?: number } })?.response?.status;
       if (status === 401) setSessionExpired(true);
       setReadError(errorMessage(requestError));
+    } finally {
+      if (readInFlightRef.current.get(conversationId) === track) {
+        readInFlightRef.current.delete(conversationId);
+      }
     }
   }, [applyReadCount, isActive]);
 
+  // Descarta el separador de no leídos una sola vez y confirma lectura si el
+  // chat sigue activo y no está archivado. El ref se limpia antes del await
+  // para que eventos concurrentes no dupliquen la operación.
+  const dismissUnreadSeparator = useCallback(async (conversationId: number) => {
+    if (!unreadSeparatorRef.current) return;
+    const currentChat = selectedChatRef.current;
+    if (!currentChat || currentChat.id !== conversationId) return;
+    unreadSeparatorRef.current = null;
+    unreadSeparatorDismissedRef.current = true;
+    unreadScrollPendingRef.current = false;
+    programmaticScrollTopRef.current = null;
+    setUnreadSeparator(null);
+    setNewMessagesMarker(null);
+    autoScrollRef.current = true;
+    setAtBottom(true);
+    if (!currentChat.archived_at) await confirmRead(conversationId);
+  }, [confirmRead]);
+  dismissUnreadSeparatorRef.current = dismissUnreadSeparator;
+
+  // Baja al final y, si había separador de no leídos, lo descarta y confirma lectura.
+  const jumpToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    scrollMessagesToBottom(behavior);
+    const currentChat = selectedChatRef.current;
+    if (unreadSeparatorRef.current && currentChat) {
+      void dismissUnreadSeparator(currentChat.id);
+    }
+  }, [scrollMessagesToBottom, dismissUnreadSeparator]);
+
+  // Carga la apertura desde el primer no leído (spec 020) si hay no leídos; si
+  // `from_unread` viene vacío o falla, cae al flujo legado. Las respuestas de
+  // otra carga o chat se descartan.
   const loadConversation = useCallback(async (chat: Chat, preserveGroupPanel = false) => {
     // Secuencia de cargas: cualquier respuesta que no sea la última se descarta.
     const requestId = ++loadSequenceRef.current;
     // Invalida también cargas de historial de la conversación anterior.
     earlierRequestSequenceRef.current += 1;
+    // Limpia cualquier estado/ref del separador de no leídos anterior. Los
+    // chats archivados usan el flujo legado aunque tengan no leídos.
+    const useUnreadFlow = chat.unread_count > 0 && !chat.archived_at;
+    unreadSeparatorRef.current = null;
+    unreadScrollPendingRef.current = false;
+    unreadSeparatorDismissedRef.current = false;
+    unreadLoadingChatIdRef.current = useUnreadFlow ? chat.id : null;
+    unreadLoadingRequestRef.current = useUnreadFlow ? requestId : null;
+    programmaticScrollTopRef.current = null;
+    setUnreadSeparator(null);
+    setNewMessagesMarker(null);
     selectedChatRef.current = chat;
     setSelectedChat(chat);
     setMessages([]);
@@ -1018,24 +1177,114 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
     setView("chat");
     if (!preserveGroupPanel) setGroupPanelOpen(false);
     setSearch("");
+    const isStale = () => (
+      loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id
+    );
+    // Sólo limpia la supresión si esta petición sigue siendo su dueña.
+    const clearUnreadLoading = () => {
+      if (unreadLoadingRequestRef.current === requestId) {
+        unreadLoadingRequestRef.current = null;
+        unreadLoadingChatIdRef.current = null;
+      }
+    };
     try {
+      if (useUnreadFlow) {
+        let unreadMessages: Message[] | null = null;
+        let firstUnreadId: number | null = null;
+        let context: Message[] = [];
+        try {
+          const firstPage = await fetchMessages(chat.id, {
+            fromUnread: true,
+            limit: MESSAGES_PAGE_SIZE,
+          });
+          if (isStale()) return;
+          if (firstPage.length > 0) {
+            const byId = new Map<number, Message>();
+            const addPage = (page: Message[]) => {
+              const sizeBefore = byId.size;
+              page.forEach((message) => {
+                if (!byId.has(message.id)) byId.set(message.id, message);
+              });
+              return byId.size > sizeBefore;
+            };
+            addPage(firstPage);
+            let currentPage = firstPage;
+            let cursor = firstPage[firstPage.length - 1].id;
+            // Encadena `after_id` mientras la página venga completa y avance.
+            while (currentPage.length >= MESSAGES_PAGE_SIZE) {
+              const nextPage = await fetchMessages(chat.id, {
+                afterId: cursor,
+                limit: MESSAGES_PAGE_SIZE,
+              });
+              if (isStale()) return;
+              if (nextPage.length === 0) break;
+              const addedNew = addPage(nextPage);
+              const nextCursor = nextPage[nextPage.length - 1]?.id;
+              if (
+                !addedNew
+                || nextCursor === undefined
+                || nextCursor <= cursor
+              ) break;
+              cursor = nextCursor;
+              currentPage = nextPage;
+            }
+            const firstUnreadIdValue = Math.min(...Array.from(byId.keys()));
+            firstUnreadId = firstUnreadIdValue;
+            // Un mensaje de contexto anterior al primer no leído (si existe).
+            context = await fetchMessages(chat.id, {
+              beforeId: firstUnreadIdValue,
+              limit: 1,
+            });
+            if (isStale()) return;
+            unreadMessages = [...byId.values()];
+          }
+        } catch {
+          if (isStale()) return;
+          unreadMessages = null;
+          firstUnreadId = null;
+          context = [];
+        }
+        if (isStale()) return;
+        if (unreadMessages && firstUnreadId !== null) {
+          const ordered = uniqueMessages([...context, ...unreadMessages]);
+          // Fusión funcional: conserva `message.new` recibidos durante la carga.
+          setMessages((previous) => uniqueMessages([...previous, ...ordered]));
+          // Sólo hay historial anterior si se obtuvo el mensaje de contexto.
+          const more = context.length > 0;
+          hasMoreHistoryRef.current = more;
+          setHasMoreHistory(more);
+          unreadSeparatorRef.current = { firstUnreadId };
+          unreadLoadingChatIdRef.current = null;
+          unreadLoadingRequestRef.current = null;
+          unreadScrollPendingRef.current = true;
+          autoScrollRef.current = false;
+          setAtBottom(false);
+          setUnreadSeparator({ firstUnreadId });
+          setSessionExpired(false);
+          // No se marca lectura al abrir mientras el separador esté activo.
+          return;
+        }
+      }
+      // Flujo legado (chat sin no leídos o fallback si `from_unread` viene vacío).
       const loaded = await fetchMessages(chat.id);
       // Otra carga más nueva o otro chat seleccionado: no tocar estado ni lectura.
-      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      if (isStale()) return;
       setMessages(uniqueMessages(loaded));
       // Si la primera página viene incompleta no hay historial anterior.
       const more = loaded.length >= MESSAGES_PAGE_SIZE;
       hasMoreHistoryRef.current = more;
       setHasMoreHistory(more);
+      clearUnreadLoading();
       applyReadCount(chat.id, 0);
       setSessionExpired(false);
       if (isActive()) await confirmRead(chat.id);
     } catch (requestError) {
-      if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
+      if (isStale()) return;
       const status = (requestError as { response?: { status?: number } })?.response?.status;
       if (status === 401) setSessionExpired(true);
       setMessageError(errorMessage(requestError));
     } finally {
+      clearUnreadLoading();
       if (loadSequenceRef.current === requestId && selectedChatRef.current?.id === chat.id) {
         setLoadingMessages(false);
       }
@@ -1044,16 +1293,25 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
 
   // Tras reconectar, pide la última página y la fusiona con lo ya cargado. No
   // reinicia páginas antiguas, no borra mensajes ni fuerza scroll al final: sólo
-  // añade lo que faltaba, con el mismo orden y deduplicación.
+  // añade lo que faltaba, con el mismo orden y deduplicación. Con el separador
+  // de no leídos activo usa `after_id` para no marcar lectura en backend.
   const refreshConversationMessages = useCallback(async (chat: Chat) => {
+    const suppressRead = shouldSuppressAutoRead(chat.id);
+    const lastKnownId = messagesRef.current[messagesRef.current.length - 1]?.id;
+    const afterId = suppressRead ? lastKnownId : undefined;
+    // Durante la carga inicial de no leídos aún no hay último id: no se llama
+    // al GET legado (marcaría lectura) ni se invalida la carga en curso.
+    if (suppressRead && afterId === undefined) return;
     const requestId = ++loadSequenceRef.current;
     try {
-      const latest = await fetchMessages(chat.id);
+      const latest = afterId !== undefined
+        ? await fetchMessages(chat.id, { afterId, limit: MESSAGES_PAGE_SIZE })
+        : await fetchMessages(chat.id);
       if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
       setMessages((previous) => uniqueMessages([...previous, ...latest]));
       setMessageError(null);
       setSessionExpired(false);
-      if (isActive()) await confirmRead(chat.id);
+      if (!suppressRead && isActive()) await confirmRead(chat.id);
     } catch (requestError) {
       if (loadSequenceRef.current !== requestId || selectedChatRef.current?.id !== chat.id) return;
       const status = (requestError as { response?: { status?: number } })?.response?.status;
@@ -1066,7 +1324,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
         setLoadingMessages(false);
       }
     }
-  }, [confirmRead, isActive]);
+  }, [confirmRead, isActive, shouldSuppressAutoRead]);
 
   const acceptTransferOffer = useCallback(async () => {
     if (!transferOffer) return;
@@ -1258,6 +1516,8 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
   useEffect(() => {
     if (!selectedChat || view !== "chat") return;
     const onActive = () => {
+      // Con separador de no leídos activo o cargando no se confirma lectura.
+      if (shouldSuppressAutoRead(selectedChat.id)) return;
       if (isActive()) void confirmRead(selectedChat.id);
     };
     document.addEventListener("visibilitychange", onActive);
@@ -1271,7 +1531,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       window.removeEventListener("blur", onActive);
       window.clearInterval(interval);
     };
-  }, [selectedChat?.id, view, confirmRead, isActive]);
+  }, [selectedChat?.id, view, confirmRead, isActive, shouldSuppressAutoRead]);
 
   const addIncomingMessage = useCallback((message: Message) => {
     if (!message?.id) return;
@@ -1636,12 +1896,12 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       if (event.message && selectedChat?.id === conversationId) {
         const incoming = event.message;
         addIncomingMessage(incoming);
-        if (incoming.user_id !== userId && !autoScrollRef.current) {
+        if (incoming.user_id !== userId && !autoScrollRef.current && !unreadSeparatorRef.current) {
           setNewMessagesMarker((previous) => previous
             ? { ...previous, count: previous.count + 1 }
             : { messageId: incoming.id, count: 1 });
         }
-        if (isActive()) void confirmRead(conversationId);
+        if (isActive() && !shouldSuppressAutoRead(conversationId)) void confirmRead(conversationId);
       }
       // Las menciones personales o globales suenan con el tono largo aunque se
       // esté leyendo ese chat; el resto usa el tono normal sólo fuera del chat
@@ -1845,7 +2105,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
       connection.unbind("disconnected", onDisconnected);
       connection.unbind("error", onError);
     };
-  }, [echo, userId, selectedChat?.id, selectedChat, pendingTransferConversationIds, groupPanelOpen, applyReadCount, addIncomingMessage, confirmRead, isActive, loadChats, refreshConversationMessages, reconcilePendingTransfer, refreshPendingTransferProfile, refreshTransferState, applyPinnedMessage]);
+  }, [echo, userId, selectedChat?.id, selectedChat, pendingTransferConversationIds, groupPanelOpen, applyReadCount, addIncomingMessage, confirmRead, isActive, shouldSuppressAutoRead, loadChats, refreshConversationMessages, reconcilePendingTransfer, refreshPendingTransferProfile, refreshTransferState, applyPinnedMessage]);
 
   useEffect(() => {
     const unread = chats.reduce((total, chat) => total + Math.max(0, chat.unread_count), 0);
@@ -2423,7 +2683,16 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               >
                 <Trash2 className="h-5 w-5" aria-hidden="true" />
               </Button>
-              <span className={`hidden text-xs sm:inline ${connected ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`} role="status">Tu conexión: {connected ? "Conectado" : "Desconectado"}</span>
+              <span
+                className={`inline-flex h-9 w-9 items-center justify-center ${connected ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}
+                role="status"
+                aria-label={`Tu conexión: ${connected ? "Conectado" : "Desconectado"}`}
+                title={`Tu conexión: ${connected ? "Conectado" : "Desconectado"}`}
+              >
+                {connected
+                  ? <Wifi className="h-5 w-5" aria-hidden="true" />
+                  : <WifiOff className="h-5 w-5" aria-hidden="true" />}
+              </span>
             </div>
           </header>
           {archived && <p role="status" className="border-b bg-amber-50 px-4 py-2 text-sm text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">Grupo archivado. Puedes consultar y descargar el historial, pero no enviar mensajes.</p>}
@@ -2503,16 +2772,34 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                 const quotedAuthor = quoted?.user?.name ?? message.reply_to?.user?.name ?? "Participante";
                 const quotedText = quoted?.content ?? message.reply_to?.excerpt ?? "";
                 const quoteAvailable = Boolean(quoted || message.reply_to);
-                const showNewMarker = newMessagesMarker?.messageId === message.id;
+                const showNewMarker = !unreadSeparator && newMessagesMarker?.messageId === message.id;
+                const showUnreadDivider = unreadSeparator?.firstUnreadId === message.id;
                 return <Fragment key={message.id}>
                   {showNewMarker && <div role="separator" aria-label="Mensajes nuevos" className="flex items-center gap-3 py-1">
                     <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
                     <button
                       type="button"
-                      onClick={() => scrollMessagesToBottom()}
+                      onClick={() => jumpToBottom()}
                       className="rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                     >
                       {newMessagesMarker!.count === 1 ? "1 mensaje nuevo" : `${newMessagesMarker!.count} mensajes nuevos`}
+                    </button>
+                    <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
+                  </div>}
+                  {showUnreadDivider && <div
+                    ref={unreadDividerRef}
+                    data-unread-divider=""
+                    role="separator"
+                    aria-label="Nuevos mensajes no leídos"
+                    className="flex items-center gap-2 py-1 sm:gap-3"
+                  >
+                    <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
+                    <button
+                      type="button"
+                      onClick={() => jumpToBottom()}
+                      className="max-w-full rounded-full bg-primary px-3 py-1 text-center text-xs font-medium text-primary-foreground shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                    >
+                      Nuevos mensajes no leídos
                     </button>
                     <span aria-hidden="true" className="h-px flex-1 bg-primary/40" />
                   </div>}
@@ -2641,7 +2928,7 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                               <span title={editedTitle(message.edited_at)}>editado</span>
                             )}
                           </span>
-                          {!archived && <div className="flex items-center gap-1">
+                          {!archived && <div className="flex items-center gap-0.5">
                             <ReactionPicker
                               ownerName={message.user?.name ?? "participante"}
                               disabled={reactionBusyIds.has(message.id)}
@@ -2653,30 +2940,31 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
                               <Button
                                 type="button"
                                 variant="ghost"
-                                size="sm"
-                                className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+                                size="icon"
+                                className="h-7 w-7 text-inherit opacity-70 hover:opacity-100"
                                 aria-label={`Editar mensaje de ${ownerName}`}
                                 onClick={() => startEdit(message)}
                               >
-                                Editar
+                                <Pencil className="h-4 w-4" aria-hidden="true" />
                               </Button>
                             )}
                             {canPin && (
                               <Button
                                 type="button"
                                 variant="ghost"
-                                size="sm"
-                                className="h-6 px-2 text-inherit opacity-70 hover:opacity-100"
+                                size="icon"
+                                className="h-7 w-7 text-inherit opacity-70 hover:opacity-100"
                                 aria-label={isPinned ? `Dejar de fijar mensaje de ${ownerName}` : `Fijar mensaje de ${ownerName}`}
                                 aria-pressed={isPinned}
                                 disabled={pinBusy}
                                 onClick={() => void handlePin(message)}
                               >
                                 <Pin className="h-4 w-4" aria-hidden="true" />
-                                <span aria-hidden="true" className="hidden sm:inline">{isPinned ? "Dejar de fijar" : "Fijar"}</span>
                               </Button>
                             )}
-                            <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>Responder</Button>
+                            <Button type="button" variant="ghost" size="icon" className="h-7 w-7 text-inherit opacity-70 hover:opacity-100" onClick={() => { setReplyTo(message); textAreaRef.current?.focus(); }} aria-label={`Responder a ${message.user?.name ?? "participante"}`}>
+                              <Reply className="h-4 w-4" aria-hidden="true" />
+                            </Button>
                           </div>}
                         </div>
                     </>
@@ -2692,15 +2980,15 @@ export default function ChatDashboard({ onLogout }: ChatDashboardProps) {
               <Button
                 type="button"
                 size="icon"
-                onClick={() => scrollMessagesToBottom("smooth")}
-                aria-label={newMessagesMarker
+                onClick={() => jumpToBottom("smooth")}
+                aria-label={!unreadSeparator && newMessagesMarker
                   ? `Ir al último mensaje (${newMessagesMarker.count} nuevos)`
                   : "Ir al último mensaje"}
                 className="h-11 w-11 rounded-full shadow-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
               >
                 <ArrowDown className="h-5 w-5" />
               </Button>
-              {newMessagesMarker && (
+              {!unreadSeparator && newMessagesMarker && (
                 <span
                   aria-hidden="true"
                   className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[11px] font-semibold leading-none text-destructive-foreground shadow"

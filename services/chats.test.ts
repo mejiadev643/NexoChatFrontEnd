@@ -149,9 +149,42 @@ describe("servicios de chats", () => {
     await fetchMessages(25, { beforeId: 40, limit: 20 });
 
     expect(urls[0].searchParams.get("before_id")).toBeNull();
+    expect(urls[0].searchParams.get("after_id")).toBeNull();
+    expect(urls[0].searchParams.get("from_unread")).toBeNull();
     expect(urls[0].searchParams.get("limit")).toBeNull();
     expect(urls[1].searchParams.get("before_id")).toBe("40");
+    expect(urls[1].searchParams.get("after_id")).toBeNull();
     expect(urls[1].searchParams.get("limit")).toBe("20");
+  });
+
+  it("mapea from_unread=1 y after_id y no envía from_unread=0", async () => {
+    const urls: URL[] = [];
+    server.use(http.get("http://localhost:8000/api/conversations/25/messages", ({ request }) => {
+      urls.push(new URL(request.url));
+      return HttpResponse.json([]);
+    }));
+
+    await fetchMessages(25, { fromUnread: true, limit: 50 });
+    await fetchMessages(25, { afterId: 80, limit: 50 });
+    await fetchMessages(25, { beforeId: 40, limit: 20 });
+    await fetchMessages(25, { fromUnread: false, limit: 10 });
+
+    expect(urls[0].searchParams.get("from_unread")).toBe("1");
+    expect(urls[0].searchParams.get("after_id")).toBeNull();
+    expect(urls[0].searchParams.get("before_id")).toBeNull();
+    expect(urls[0].searchParams.get("limit")).toBe("50");
+    expect(urls[1].searchParams.get("after_id")).toBe("80");
+    expect(urls[1].searchParams.get("from_unread")).toBeNull();
+    expect(urls[1].searchParams.get("before_id")).toBeNull();
+    expect(urls[1].searchParams.get("limit")).toBe("50");
+    expect(urls[2].searchParams.get("before_id")).toBe("40");
+    expect(urls[2].searchParams.get("after_id")).toBeNull();
+    expect(urls[2].searchParams.get("from_unread")).toBeNull();
+    expect(urls[2].searchParams.get("limit")).toBe("20");
+    expect(urls[3].searchParams.get("from_unread")).toBeNull();
+    expect(urls[3].searchParams.get("after_id")).toBeNull();
+    expect(urls[3].searchParams.get("before_id")).toBeNull();
+    expect(urls[3].searchParams.get("limit")).toBe("10");
   });
 
   it("normaliza reactions en los mensajes, conserva emojis libres y descarta identidades ajenas", async () => {

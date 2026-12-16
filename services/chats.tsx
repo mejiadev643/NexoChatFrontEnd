@@ -135,17 +135,23 @@ export async function fetchChats(): Promise<Chat[]> {
   return response.data.map(safeChat);
 }
 
-// Opciones de paginación del historial. `before_id` pide mensajes anteriores
-// al id indicado (orden ascendente) y no marca lectura; `limit` se limita en
-// backend a 50, por eso el front no envía valores mayores.
+// Opciones de paginación del historial (specs 006 y 020). `before_id` pide
+// mensajes anteriores, `after_id` posteriores y `from_unread` desde el primer
+// no leído; ninguno marca lectura. `limit` se limita en backend a 50, por eso
+// el front no envía valores mayores.
 export interface FetchMessagesOptions {
   beforeId?: number;
+  afterId?: number;
+  fromUnread?: boolean;
   limit?: number;
 }
 
 export async function fetchMessages(chatId: number, options?: FetchMessagesOptions): Promise<Message[]> {
   const params: Record<string, number> = {};
   if (options?.beforeId !== undefined) params.before_id = options.beforeId;
+  if (options?.afterId !== undefined) params.after_id = options.afterId;
+  // Sólo se envía cuando es verdadero: `from_unread=0` no activa ningún modo.
+  if (options?.fromUnread === true) params.from_unread = 1;
   if (options?.limit !== undefined) params.limit = options.limit;
   const response = await api.get<Message[]>(
     `/api/conversations/${chatId}/messages`,

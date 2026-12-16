@@ -1,7 +1,7 @@
 import axios from "axios";
 import { resolveBrowserHost } from "@/lib/runtime-host";
 
-const DEFAULT_API_PORT = "8000";
+const DEFAULT_API_PORT = "8010";
 
 /**
  * La API corre en el mismo host que la página pero en otro puerto. Se resuelve
